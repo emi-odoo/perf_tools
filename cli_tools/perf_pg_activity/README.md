@@ -17,6 +17,7 @@ Needs Python ≥ 3.10, plus `bash`, `nohup` and `psql` where the sampler runs. F
 ## Usage
 
 ```sh
+perf-pg-activity                                      # open the TUI
 perf-pg-activity start 12345678@my-project.odoo.com   # start a 10 min sampler on the server, print its session id, return
 perf-pg-activity start --local mydb -d 120            # or sample the local database mydb for 2 min
 perf-pg-activity stop                                 # stop the last session before its end
@@ -41,6 +42,13 @@ perf-pg-activity stats 12345678@my-project.odoo.com   # exact calls / times from
 | `fetch`, `analyze` | `--html` | | write `~/.perf-pg-activity/reports/<session>.html` and open it, instead of the text report |
 
 `start` first checks that `psql` connects. It then launches the sampler with `nohup` and returns, so you can close the terminal or the connection. The session id is the UTC start time. `stop` ends the sampling early. Fetching a session that is still running gives a partial result and says how long is left; `analyze` fetches it again until it is done. If `psql` reported errors while sampling (e.g. the connection was killed), `fetch` prints them, and `list` shows a sampler that died before its end as `stopped`.
+
+### TUI
+
+`perf-pg-activity` with no command opens a terminal UI over the same sessions as the commands, so you can switch between both:
+
+- **Sessions**: enter an SSH host or a local database, a duration and an interval, then *Start* (or Enter). The table lists the sessions with their status (running / stopped / done). On the highlighted one: `s` stops it, `d` deletes it (like `clean`), Enter analyzes it. `r` refreshes the statuses. *pg_stat_statements* runs `stats` on the host or database entered and shows it in the **Stats** tab.
+- **Analyze**: the text report of a session id or CSV path, fetched first if needed (Enter). *Fetch again* gets the rest of a running session, *HTML report* opens the interactive report. *Top* sets how many statements are listed.
 
 ### Trying it locally
 
