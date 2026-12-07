@@ -5,7 +5,7 @@ from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, ScrollableContainer
-from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Static, TabbedContent, TabPane
+from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, Static, TabbedContent, TabPane
 
 from . import analysis, cli
 
@@ -57,6 +57,7 @@ class PerfPgActivityApp(App):
                     yield Input("20", type="integer", id="top")
                     yield Button("Fetch again", id="fetch")
                     yield Button("HTML report", id="report")
+                    yield Checkbox("Anonymized", id="anonymize", tooltip="leave the real queries, with their values, out of the report so it can be shared")
                 with ScrollableContainer(id="report-box"):
                     yield Static(id="report-text")
             with TabPane("Stats", id="stats-tab"):
@@ -194,4 +195,4 @@ class PerfPgActivityApp(App):
         if getattr(self, "df", None) is None:
             self.notify("Analyze a session first", severity="error")
             return
-        self.notify(f"Report saved to {cli.open_html(self.df, self.file)}")
+        self.notify(f"Report saved to {cli.open_html(self.df, self.file, self.query_one(Checkbox).value)}")

@@ -112,7 +112,7 @@
   </section>
   <section class="card" id="detail" hidden>
     <div class="detail-head"><h2 id="detail-title"></h2><button type="button" id="copy">Copy EXPLAIN</button></div>
-    <p class="hint">Real query of the longest run seen, values included. Run it with <code>EXPLAIN (ANALYZE, BUFFERS)</code> on a copy of the database.</p>
+    <p class="hint" id="example-hint">Real query of the longest run seen, values included. Run it with <code>EXPLAIN (ANALYZE, BUFFERS)</code> on a copy of the database.</p>
     <pre id="example"></pre>
   </section>
   <section class="card graph">
@@ -223,7 +223,7 @@ function render() {
   const mine = (r) => selected === null || r[S] === selected;
   const focus = active.filter(mine);
 
-  $("sub").textContent = `${DATA.source} · ${new Date(from).toLocaleString()} → ${clock(to)} · ${fmtInt.format(samples.length)} samples every ~${Math.round(DATA.spacing * 1000)} ms${q ? ` · statements matching “${q}”` : ""}${selected === null ? "" : ` · selected statement: ${short(DATA.statements[selected])}`}`;
+  $("sub").textContent = `${DATA.source} · ${new Date(from).toLocaleString()} → ${clock(to)} · ${fmtInt.format(samples.length)} samples every ~${Math.round(DATA.spacing * 1000)} ms${DATA.anonymized ? " · anonymized" : ""}${q ? ` · statements matching “${q}”` : ""}${selected === null ? "" : ` · selected statement: ${short(DATA.statements[selected])}`}`;
 
   const perSample = new Map();
   for (const r of focus) perSample.set(r[T], (perSample.get(r[T]) || 0) + 1);
@@ -271,7 +271,7 @@ function render() {
   $("detail").hidden = selected === null;
   if (selected !== null) {
     $("detail-title").textContent = short(DATA.statements[selected]);
-    $("example").textContent = DATA.examples[selected];
+    $("example").textContent = DATA.anonymized ? DATA.statements[selected] : DATA.examples[selected];
   }
 
   const waits = new Map();
@@ -354,6 +354,10 @@ for (const e of document.querySelectorAll(".spacing")) e.textContent = `${Math.r
 $("rank").append(...Object.entries(METRICS).map(([k, label]) => el("option", label, { value: k })));
 for (const id of ["from", "to"]) Object.assign($(id), { min: localInput(first), max: localInput(last) });
 $("all").onclick = () => { $("from").value = localInput(first); $("to").value = localInput(last); render(); };
+if (DATA.anonymized) {
+  $("copy").hidden = true;
+  $("example-hint").textContent = "Anonymized report: values are shown as ?, the real queries are left out.";
+}
 $("copy").onclick = () => navigator.clipboard.writeText(`EXPLAIN (ANALYZE, BUFFERS) ${DATA.examples[selected]};`);
 $("filters").addEventListener("input", render);
 addEventListener("resize", render);

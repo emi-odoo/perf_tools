@@ -18,7 +18,8 @@ LEFT JOIN pg_stat_activity ON datname = current_database() AND pid <> pg_backend
 STATEMENTS_SQL = """SELECT s.* FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid WHERE d.datname = current_database()"""
 # literals differ between executions of the same statement, so they are masked to group them
 NORMALIZE = [
-    (r"'(?:[^']|'')*'", "?"),
+    # or unclosed: Postgres cuts queries at 1024 characters, possibly inside a string
+    (r"'(?:[^']|'')*(?:'|$)", "?"),
     (r"\b\d+(?:\.\d+)?\b", "?"),
     (r"[(\[]\s*\?(?:\s*,\s*\?)*\s*[)\]]", "(?)"),
     # multi-row VALUES: Odoo batches inserts in varying sizes
@@ -110,8 +111,9 @@ def statements_report(df: pd.DataFrame, top: int) -> str:
     ])
 
 
-def html(df: pd.DataFrame, source: str) -> str:
-    """Self-contained HTML report: the page aggregates the sampled rows itself so it can be filtered."""
+def html(df: pd.DataFrame, source: str, anonymize: bool = False) -> str:
+    """Self-contained HTML report: the page aggregates the sampled rows itself so it can be filtered.
+    anonymize leaves out the real queries, the only place values appear, so the page can be shared."""
     # not astype("int64"): its unit depends on the parsed resolution (ns, us...)
     ms = lambda s: ((pd.to_datetime(s, utc=True) - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(milliseconds=1)).tolist()
     nulls = lambda s: s.astype(object).where(s.notna(), None).tolist()
@@ -128,7 +130,8 @@ def html(df: pd.DataFrame, source: str) -> str:
         "spacing": samples.diff().median().total_seconds() if len(samples) > 1 else 0,
         "samples": ms(samples),
         "statements": statements.tolist(),
-        "examples": nulls(examples),
+        "examples": [] if anonymize else nulls(examples),
+        "anonymized": anonymize,
         "waits": waits.tolist(),
         "states": states.tolist(),
         "rows": list(zip(ms(busy["ts"]), statement.tolist(), busy["pid"].astype(int).tolist(), ms(busy["query_start"].fillna(busy["ts"])),

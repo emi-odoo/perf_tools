@@ -145,10 +145,10 @@ def session_file(name: str | None) -> tuple[Path, list[str]]:
     return file, []
 
 
-def open_html(df: pd.DataFrame, file: Path) -> Path:
-    path = DATA_DIR / "reports" / f"{file.stem}.html"
+def open_html(df: pd.DataFrame, file: Path, anonymize: bool = False) -> Path:
+    path = DATA_DIR / "reports" / f"{file.stem}{'-anonymized' if anonymize else ''}.html"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(analysis.html(df, file.name))
+    path.write_text(analysis.html(df, file.name, anonymize))
     # The browser would inherit our terminal and print its own log lines on it.
     subprocess.Popen([sys.executable, "-m", "webbrowser", path.as_uri()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return path
@@ -170,7 +170,7 @@ def clean(session: str) -> str:
     code = run(s["host"], s.get("db"), f"cd ~/{REMOTE_DIR} 2>/dev/null || exit 0; {ALIVE.format(session=session)} && exit 3; rm -f {session}.*").returncode
     if code == 3:
         raise Failed(f"Session {session} is still sampling: stop it or clean it once it is done")
-    for path in [*DATA_DIR.glob(f"{session}.*"), DATA_DIR / "reports" / f"{session}.html"]:
+    for path in [*DATA_DIR.glob(f"{session}.*"), *(DATA_DIR / "reports").glob(f"{session}*.html")]:
         path.unlink(missing_ok=True)
     if code:
         raise Failed(f"Session {session}: local files deleted, but not the copy on {s['host'] or 'local'}; run clean again later")
@@ -207,7 +207,10 @@ def main() -> None:
         p.add_argument("-n", "--top", type=int, default=20, help="statements to list (default: 20)")
     for p in (fetch_parser, analyze_parser):
         p.add_argument("--html", action="store_true", help=f"write an interactive HTML report to {DATA_DIR}/reports/ and open it")
+        p.add_argument("--anonymize", action="store_true", help="with --html: leave the real queries, with their values, out of the report so it can be shared")
     args = parser.parse_args()
+    if getattr(args, "anonymize", False) and not args.html:
+        parser.error("--anonymize only applies to the HTML report: add --html")
     if not args.command:
         from .app import PerfPgActivityApp  # Textual is slow to import: only when the TUI is wanted
         return PerfPgActivityApp().run()
@@ -236,5 +239,5 @@ def main() -> None:
         print(note + "\n", file=sys.stderr)
     df = analysis.load(file)
     if args.html:
-        return print(f"Report saved to {open_html(df, file)}")
+        return print(f"Report saved to {open_html(df, file, args.anonymize)}")
     print(analysis.report(df, args.top))
