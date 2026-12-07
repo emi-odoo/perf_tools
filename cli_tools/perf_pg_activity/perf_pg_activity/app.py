@@ -99,7 +99,7 @@ class PerfPgActivityApp(App):
         table = self.query_one(DataTable)
         selected = self.selected()
         table.clear()
-        colors = {"running": "green", "stopped": "red", "done": ""}
+        colors = {"running": "green", "stopped": "red", "unreachable": "yellow", "done": ""}
         for session, s, status in rows:
             started = datetime.strptime(session + "+0000", "%Y%m%dT%H%M%S%z").astimezone()
             table.add_row(session, f"{started:%Y-%m-%d %H:%M:%S}", cli.target(s), f"{datetime.fromtimestamp(s['end']):%H:%M:%S}",

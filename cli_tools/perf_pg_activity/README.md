@@ -23,7 +23,7 @@ perf-pg-activity start --local mydb -d 120            # or sample the local data
 perf-pg-activity stop                                 # stop the last session before its end
 perf-pg-activity fetch                                # download the last session and analyze it
 perf-pg-activity fetch 20261207T092656 -n 50          # a given session, list 50 statements
-perf-pg-activity list                                 # sessions started, with host and running / stopped / done
+perf-pg-activity list                                 # sessions started, with host and running / stopped / unreachable / done
 perf-pg-activity clean 20261207T092656                # delete a session's files and report, on your PC and on the server
 perf-pg-activity clean --all                          # same for every finished session
 perf-pg-activity analyze                              # analyze the last session again (fetches it if not done yet)
@@ -43,7 +43,7 @@ perf-pg-activity stats 12345678@my-project.odoo.com   # exact calls / times from
 | `fetch`, `analyze` | `--html` | | write `~/.perf-pg-activity/reports/<session>.html` and open it, instead of the text report |
 | `fetch`, `analyze` | `--anonymize` | | with `--html`: write `<session>-anonymized.html`, which leaves the real queries out |
 
-`start` first checks that `psql` connects. It then launches the sampler with `nohup` and returns, so you can close the terminal or the connection. The session id is the UTC start time. `stop` ends the sampling early. Fetching a session that is still running gives a partial result and says how long is left; `fetch` and `analyze` get it again until it is done. A session fetched once it was done is never downloaded again: both use the local copy. If `psql` reported errors while sampling (e.g. the connection was killed), `fetch` prints them, and `list` shows a sampler that died before its end as `stopped`.
+`start` first checks that `psql` connects. It then launches the sampler with `nohup` and returns, so you can close the terminal or the connection. The session id is the UTC start time. `stop` ends the sampling early. Fetching a session that is still running gives a partial result and says how long is left; `fetch` and `analyze` get it again until it is done. A session fetched once it was done is never downloaded again: both use the local copy. If `psql` reported errors while sampling (e.g. the connection was killed), `fetch` prints them, and `list` shows a sampler that died before its end as `stopped`, and one whose server SSH could not reach as `unreachable`.
 
 ### Sharing a report
 
@@ -53,7 +53,7 @@ Statements are grouped with their values masked (`WHERE id = ?`, `IN (?)`), but 
 
 `perf-pg-activity` with no command opens a terminal UI over the same sessions as the commands, so you can switch between both:
 
-- **Sessions**: enter an SSH host or a local database, a duration and an interval, then *Start* (or Enter). The table lists the sessions with their status (running / stopped / done). On the highlighted one: `s` stops it, `d` deletes it (like `clean`), Enter analyzes it. `r` refreshes the statuses. *pg_stat_statements* runs `stats` on the host or database entered and shows it in the **Stats** tab.
+- **Sessions**: enter an SSH host or a local database, a duration and an interval, then *Start* (or Enter). The table lists the sessions with their status (running / stopped / unreachable / done). On the highlighted one: `s` stops it, `d` deletes it (like `clean`), Enter analyzes it. `r` refreshes the statuses. *pg_stat_statements* runs `stats` on the host or database entered and shows it in the **Stats** tab.
 - **Analyze**: the text report of a session id or CSV path, fetched first if needed (Enter, again to get the rest of a session still sampling). *HTML report* opens the interactive report, without the real queries if *Anonymized* is ticked. *Top* sets how many statements are listed.
 
 ### Trying it locally

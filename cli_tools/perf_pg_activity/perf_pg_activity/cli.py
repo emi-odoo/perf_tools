@@ -103,8 +103,10 @@ def start(host: str | None, db: str | None, duration: int, interval: float) -> s
 
 def stop(session: str | None) -> str:
     session, s = pick(session)
-    if run(s["host"], s.get("db"), f"cd ~/{REMOTE_DIR} && {ALIVE.format(session=session)} && touch {session}.stop").returncode:
-        raise Failed(f"Session {session} is not sampling")
+    result = run(s["host"], s.get("db"), f"cd ~/{REMOTE_DIR} && {ALIVE.format(session=session)} && touch {session}.stop")
+    if result.returncode:
+        # 255: ssh itself failed, so whether the sampler runs is unknown
+        raise Failed(result.stderr if result.returncode == 255 and not s.get("db") else f"Session {session} is not sampling")
     sessions = load_sessions()
     sessions[session]["end"] = datetime.now(timezone.utc).timestamp()
     save_sessions(sessions)
@@ -119,7 +121,9 @@ def status(session: str, s: dict) -> str:
     # only sessions that should still run are checked: a sampler that died is told apart from a running one
     if s["end"] <= datetime.now(timezone.utc).timestamp():
         return "done"
-    return "stopped" if run(s["host"], s.get("db"), f"cd ~/{REMOTE_DIR} && {ALIVE.format(session=session)}").returncode else "running"
+    code = run(s["host"], s.get("db"), f"cd ~/{REMOTE_DIR} && {ALIVE.format(session=session)}").returncode
+    # 255: ssh itself failed, so whether the sampler runs is unknown
+    return "unreachable" if code == 255 and not s.get("db") else "stopped" if code else "running"
 
 
 def fetch(session: str | None, out: Path | None = None) -> tuple[Path, list[str]]:
