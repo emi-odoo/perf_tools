@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perf-pg-activity"
+version = "0.1.0"
+description = "Sample pg_stat_activity of an Odoo instance over SSH and rank the statements that keep the database busy"
+requires-python = ">=3.10"
+dependencies = ["pandas"]
+
+[project.scripts]
+perf-pg-activity = "perf_pg_activity.cli:main"
+
+[tool.setuptools]
+packages = ["perf_pg_activity"]
