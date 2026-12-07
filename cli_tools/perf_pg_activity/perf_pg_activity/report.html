@@ -238,7 +238,7 @@ function render() {
   const mine = (r) => selected === null || r[S] === selected;
   const focus = active.filter(mine);
 
-  $("sub").textContent = `${DATA.source} · ${new Date(from).toLocaleString()} → ${clock(to)} · ${fmtInt.format(samples.length)} samples every ~${Math.round(DATA.spacing * 1000)} ms${DATA.anonymized ? " · anonymized" : ""}${q ? ` · statements matching “${q}”` : ""}${selected === null ? "" : ` · selected statement: ${short(DATA.statements[selected])}`}`;
+  $("sub").textContent = `${DATA.source} · ${new Date(from).toLocaleString([], { hour12: false })} → ${clock(to)} · ${fmtInt.format(samples.length)} samples every ~${Math.round(DATA.spacing * 1000)} ms${DATA.anonymized ? " · anonymized" : ""}${q ? ` · statements matching “${q}”` : ""}${selected === null ? "" : ` · selected statement: ${short(DATA.statements[selected])}`}`;
 
   const perSample = new Map();
   for (const r of focus) perSample.set(r[T], (perSample.get(r[T]) || 0) + 1);
