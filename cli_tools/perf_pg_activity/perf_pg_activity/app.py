@@ -68,6 +68,11 @@ class PerfPgActivityApp(App):
         self.query_one(DataTable).add_columns("Session", "Started", "Target", "Ends", "Status")
         self.action_refresh()
 
+    def on_unmount(self) -> None:
+        cli.QUITTING.set()
+        for proc in list(cli.RUNNING):
+            proc.kill()
+
     def check_action(self, action: str, parameters: tuple) -> bool:
         # s / d act on the highlighted session: only where the table is shown
         return action not in ("stop", "delete") or self.query_one(TabbedContent).active == "sessions"

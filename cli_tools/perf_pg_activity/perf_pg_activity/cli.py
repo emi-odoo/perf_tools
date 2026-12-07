@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +33,11 @@ ALIVE = "kill -0 $(cat {session}.pid 2>/dev/null) 2>/dev/null"
 
 SSH_HELP = ("ssh could not connect to {host}. Check that `ssh {host}` works without any prompt: use the build's "
             "SSH address (odoo.sh: Connect > SSH), and load a passphrase key in ssh-agent.")
+
+
+# the TUI kills these on quit: its worker threads would otherwise keep the process waiting on them
+RUNNING: set[subprocess.Popen] = set()
+QUITTING = threading.Event()
 
 
 class Failed(Exception):
@@ -65,8 +71,15 @@ def run(host: str | None, db: str | None, script: str) -> subprocess.CompletedPr
         # BatchMode: fail instead of hanging on a password prompt nobody can answer;
         # accept-new: every odoo.sh build has a new hostname, so trust unseen host keys (changed ones are still refused)
         cmd, env = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", host, "bash -s"], None
-    result = subprocess.run(cmd, input=script.encode(), env=env, capture_output=True)
-    result.stderr = result.stderr.decode().strip()
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:
+        RUNNING.add(proc)
+        if QUITTING.is_set():
+            proc.kill()
+        try:
+            stdout, stderr = proc.communicate(script.encode())
+        finally:
+            RUNNING.discard(proc)
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr.decode().strip())
     if result.returncode == 255 and not db:
         result.stderr = f"{result.stderr}\n{SSH_HELP.format(host=host)}".strip()
     return result
