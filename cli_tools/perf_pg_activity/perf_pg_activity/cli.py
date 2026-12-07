@@ -110,15 +110,18 @@ def status(session: str, s: dict) -> str:
 
 
 def fetch(session: str | None, out: Path | None = None) -> tuple[Path, list[str]]:
-    """Download a session; returns its CSV and notes worth showing (psql errors, partial result)."""
+    """Download a session, unless it is complete locally; returns its CSV and notes worth showing (psql errors, partial result)."""
     session, s = pick(session)
     out = out or DATA_DIR
+    file = out / f"{session}.csv"
+    # no .pid file: the sampler had ended when it was fetched, so there is nothing more to get
+    if file.exists() and not file.with_suffix(".pid").exists():
+        return file, [f"Session {session} already fetched to {file}"]
     out.mkdir(parents=True, exist_ok=True)
     # the .pid file comes along only while the sampler runs: it marks the CSV as partial
     script = f"cd ~/{REMOTE_DIR} && {{ {ALIVE.format(session=session)} || rm -f {session}.pid; }} && tar cz {session}.*"
     result = run(s["host"], s.get("db"), script)
     check(result, f"Could not fetch session {session} from {s['host'] or 'local'}")
-    file = out / f"{session}.csv"
     file.with_suffix(".pid").unlink(missing_ok=True)
     subprocess.run(["tar", "xz", "-C", out], input=result.stdout, check=True)
     notes = []
@@ -136,13 +139,7 @@ def fetch(session: str | None, out: Path | None = None) -> tuple[Path, list[str]
 def session_file(name: str | None) -> tuple[Path, list[str]]:
     """The CSV of a session or a CSV path, fetching the session if it was not, or only partly."""
     file = Path(name).expanduser() if name else None
-    if file and file.is_file():
-        return file, []
-    file = DATA_DIR / f"{name or max(load_sessions(), default='')}.csv"
-    # a .pid file: fetched while still sampling, so there is more now
-    if not file.exists() or file.with_suffix(".pid").exists():
-        return fetch(name)
-    return file, []
+    return (file, []) if file and file.is_file() else fetch(name)
 
 
 def open_html(df: pd.DataFrame, file: Path, anonymize: bool = False) -> Path:

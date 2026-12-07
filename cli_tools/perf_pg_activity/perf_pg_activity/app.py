@@ -55,7 +55,6 @@ class PerfPgActivityApp(App):
                     yield Input(placeholder="session id or CSV path (default: the last session started)", id="session")
                     yield Label("Top", classes="inline")
                     yield Input("20", type="integer", id="top")
-                    yield Button("Fetch again", id="fetch")
                     yield Button("HTML report", id="report")
                     yield Checkbox("Anonymized", id="anonymize", tooltip="leave the real queries, with their values, out of the report so it can be shared")
                 with ScrollableContainer(id="report-box"):
@@ -162,21 +161,14 @@ class PerfPgActivityApp(App):
 
     @on(Input.Submitted, "#analyze Input")
     def analyze(self) -> None:
-        self.load(False)
-
-    @on(Button.Pressed, "#fetch")
-    def fetch_again(self) -> None:
-        self.load(True)
-
-    def load(self, fetch: bool) -> None:
         self.query_one("#report-box").loading = True
-        self.load_worker(self.query_one("#session", Input).value.strip() or None, fetch, self.top())
+        self.load_worker(self.query_one("#session", Input).value.strip() or None, self.top())
 
     @work(thread=True, exclusive=True, group="load")
-    def load_worker(self, name: str | None, fetch: bool, top: int) -> None:
+    def load_worker(self, name: str | None, top: int) -> None:
         self.df = None
         try:
-            self.file, notes = cli.fetch(name) if fetch else cli.session_file(name)
+            self.file, notes = cli.session_file(name)
             for note in notes:
                 self.notify(note, severity="warning" if "partial" in note or "error" in note else "information", timeout=10)
             self.df = analysis.load(self.file)
