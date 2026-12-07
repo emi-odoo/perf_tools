@@ -118,9 +118,10 @@ class PerfLogsApp(App):
         status.update(f"Connecting to {host}…")
         out.parent.mkdir(parents=True, exist_ok=True)
         part = out.with_name(out.name + ".part")
-        # BatchMode: fail instead of hanging on a password prompt nobody can answer
+        # BatchMode: fail instead of hanging on a password prompt nobody can answer;
+        # accept-new: every odoo.sh build has a new hostname, so trust unseen host keys (changed ones are still refused)
         proc = await asyncio.create_subprocess_exec(
-            "ssh", "-o", "BatchMode=yes", host, "bash -s",
+            "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", host, "bash -s",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         proc.stdin.write(REMOTE_SCRIPT.format(logs=logs).encode())

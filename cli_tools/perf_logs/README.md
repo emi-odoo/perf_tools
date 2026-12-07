@@ -5,10 +5,10 @@ Find the routes that cost an Odoo instance the most server time. `perf-logs` pul
 ## Install
 
 ```sh
-pipx install -e ~/Desktop/projects/perf_tools/perf_tools/cli_tools/perf_logs
+pipx install -e ./cli_tools/perf_logs   # from the repository root
 ```
 
-Needs Python ≥ 3.10 and `ssh` on your machine. The remote host needs key-based SSH access (SSH runs in batch mode, so a password prompt fails instead of hanging) and `zcat` + `awk`, which odoo.sh and standard Linux servers have.
+Needs Python ≥ 3.10 and `ssh` on your machine. The remote host needs key-based SSH access (SSH runs in batch mode, so a password prompt fails instead of hanging; the host key of a build never seen before is accepted automatically, a changed one is refused) and `zcat` + `awk`, which odoo.sh and standard Linux servers have.
 
 ## Usage
 
