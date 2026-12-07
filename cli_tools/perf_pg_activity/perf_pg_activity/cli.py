@@ -22,13 +22,26 @@ psql -XAtqc 'SELECT 1' > /dev/null
 mkdir -p ~/{dir} && cd ~/{dir}
 echo {header} > {session}.csv
 export SQL="{sql}"
-nohup bash -c 'end=$((SECONDS + {duration})); while ((SECONDS < end)); do echo "COPY ($SQL) TO STDOUT WITH CSV;"; sleep {interval}; done | psql -XAtq' \\
-    >> {session}.csv 2>> errors.log < /dev/null &
+nohup bash -c 'end=$((SECONDS + {duration})); while ((SECONDS < end)) && [ ! -e {session}.stop ]; do echo "COPY ($SQL) TO STDOUT WITH CSV;"; sleep {interval}; done | psql -XAtq' \\
+    >> {session}.csv 2> {session}.err < /dev/null &
+echo $! > {session}.pid
 """
+# succeeds only while the session's sampler runs
+ALIVE = "kill -0 $(cat {session}.pid 2>/dev/null) 2>/dev/null"
 
 
 def load_sessions() -> dict:
     return json.loads(SESSIONS.read_text()) if SESSIONS.exists() else {}
+
+
+def pick(session: str | None) -> tuple[str, dict]:
+    sessions = load_sessions()
+    if not sessions:
+        sys.exit("No session started yet")
+    session = session or max(sessions)
+    if session not in sessions:
+        sys.exit(f"Unknown session {session}, known: {', '.join(sorted(sessions))}")
+    return session, sessions[session]
 
 
 def run(host: str | None, db: str | None, script: str, **kwargs) -> subprocess.CompletedProcess:
@@ -57,24 +70,38 @@ def start(host: str | None, db: str | None, duration: int, interval: float) -> N
     print(f"Session {session} sampling {host or f'local database {db}'} for {duration} s into ~/{REMOTE_DIR}/{session}.csv\nGet it with: perf-pg-activity fetch")
 
 
-def fetch(session: str | None, out: Path | None) -> Path:
+def stop(session: str | None) -> None:
+    session, s = pick(session)
+    if run(s["host"], s.get("db"), f"cd ~/{REMOTE_DIR} && {ALIVE.format(session=session)} && touch {session}.stop").returncode:
+        sys.exit(f"Session {session} is not sampling")
     sessions = load_sessions()
-    if not sessions:
-        sys.exit("No session started yet")
-    session = session or max(sessions)
-    if session not in sessions:
-        sys.exit(f"Unknown session {session}, known: {', '.join(sorted(sessions))}")
-    host, db = sessions[session]["host"], sessions[session].get("db")
-    out = out or DATA_DIR / f"{session}.csv"
-    with out.open("wb") as f:
-        if run(host, db, f"cat ~/{REMOTE_DIR}/{session}.csv", stdout=f).returncode:
-            out.unlink()
-            sys.exit(f"Could not fetch session {session} from {host or 'local'}")
-    left = sessions[session]["end"] - datetime.now(timezone.utc).timestamp()
-    if left > 0:
-        print(f"Session {session} is still sampling for {left:.0f} s: this is a partial result, fetch again later for the rest.\n", file=sys.stderr)
-    print(f"Session {session} of {host or f'local database {db}'} saved to {out}\n", file=sys.stderr)
-    return out
+    sessions[session]["end"] = datetime.now(timezone.utc).timestamp()
+    SESSIONS.write_text(json.dumps(sessions, indent=2))
+    print(f"Session {session} stops after its current sample. Get it with: perf-pg-activity fetch")
+
+
+def fetch(session: str | None, out: Path | None) -> Path:
+    session, s = pick(session)
+    host, db = s["host"], s.get("db")
+    out = out or DATA_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    # the .pid file comes along only while the sampler runs: it marks the CSV as partial
+    script = f"cd ~/{REMOTE_DIR} && {{ {ALIVE.format(session=session)} || rm -f {session}.pid; }} && tar cz {session}.*"
+    result = run(host, db, script, stdout=subprocess.PIPE)
+    if result.returncode:
+        sys.exit(f"Could not fetch session {session} from {host or 'local'}")
+    file = out / f"{session}.csv"
+    file.with_suffix(".pid").unlink(missing_ok=True)
+    subprocess.run(["tar", "xz", "-C", out], input=result.stdout, check=True)
+    if errors := file.with_suffix(".err").read_text():
+        print(f"psql reported errors while sampling:\n{errors}", file=sys.stderr)
+    left = s["end"] - datetime.now(timezone.utc).timestamp()
+    if file.with_suffix(".pid").exists():
+        print(f"Session {session} is still sampling for {max(left, 0):.0f} s: this is a partial result, fetch again later for the rest.\n", file=sys.stderr)
+    elif left > 0:
+        print(f"Session {session} stopped {left:.0f} s before its end: see the errors above.\n", file=sys.stderr)
+    print(f"Session {session} of {host or f'local database {db}'} saved to {file}\n", file=sys.stderr)
+    return file
 
 
 def stats(host: str | None, db: str | None) -> pd.DataFrame:
@@ -87,19 +114,19 @@ def stats(host: str | None, db: str | None) -> pd.DataFrame:
 
 def clean(targets: list[str], everything: bool) -> None:
     sessions = load_sessions()
-    now = datetime.now(timezone.utc).timestamp()
     for session in sorted(sessions) if everything else targets:
         if session not in sessions:
             print(f"Unknown session {session}", file=sys.stderr)
             continue
-        host, db, end = sessions[session]["host"], sessions[session].get("db"), sessions[session]["end"]
+        host, db = sessions[session]["host"], sessions[session].get("db")
         # a running sampler would keep writing to the deleted file
-        if end > now:
-            print(f"Session {session} is still sampling for {end - now:.0f} s: clean it once it is done", file=sys.stderr)
+        code = run(host, db, f"cd ~/{REMOTE_DIR} 2>/dev/null || exit 0; {ALIVE.format(session=session)} && exit 3; rm -f {session}.*").returncode
+        if code == 3:
+            print(f"Session {session} is still sampling: stop it or clean it once it is done", file=sys.stderr)
             continue
-        for path in (DATA_DIR / f"{session}.csv", DATA_DIR / "reports" / f"{session}.html"):
+        for path in [*DATA_DIR.glob(f"{session}.*"), DATA_DIR / "reports" / f"{session}.html"]:
             path.unlink(missing_ok=True)
-        if run(host, db, f"rm -f ~/{REMOTE_DIR}/{session}.csv").returncode:
+        if code:
             print(f"Session {session}: local files deleted, but not the copy on {host or 'local'}; run clean again later", file=sys.stderr)
             continue
         del sessions[session]
@@ -113,16 +140,18 @@ def main() -> None:
     start_parser = commands.add_parser("start", help="start sampling the database of HOST in the background and return")
     start_parser.add_argument("-d", "--duration", type=int, default=600, help="seconds to sample (default: 600)")
     start_parser.add_argument("-i", "--interval", type=float, default=0.05, help="seconds between samples (default: 0.05)")
+    stop_parser = commands.add_parser("stop", help="stop a session's sampler before its end")
+    stop_parser.add_argument("session", nargs="?", help="session id (default: the last one started)")
     fetch_parser = commands.add_parser("fetch", help="download a session and analyze it")
     fetch_parser.add_argument("session", nargs="?", help="session id (default: the last one started)")
-    fetch_parser.add_argument("-o", "--output", type=Path, help=f"local CSV (default: {DATA_DIR}/<session>.csv)")
+    fetch_parser.add_argument("-o", "--output", type=Path, help=f"directory to save the session's files in (default: {DATA_DIR})")
     analyze_parser = commands.add_parser("analyze", help="analyze a session or CSV, fetching the session first if needed")
     analyze_parser.add_argument("target", nargs="?", help="session id or CSV file (default: the last session started)")
     commands.add_parser("list", help="list the sessions started")
-    clean_parser = commands.add_parser("clean", help="delete sessions' CSV and report, locally and where they were sampled")
+    clean_parser = commands.add_parser("clean", help="delete sessions' files and report, locally and where they were sampled")
     clean_target = clean_parser.add_mutually_exclusive_group(required=True)
     clean_target.add_argument("sessions", nargs="*", default=[], help="session ids")
-    clean_target.add_argument("--all", action="store_true", help="every finished session")
+    clean_target.add_argument("--all", action="store_true", help="every session not sampling")
     stats_parser = commands.add_parser("stats", help="exact calls and times per statement from pg_stat_statements of HOST")
     for p in (start_parser, stats_parser):
         target = p.add_mutually_exclusive_group(required=True)
@@ -135,11 +164,14 @@ def main() -> None:
     args = parser.parse_args()
     if args.command == "start":
         return start(args.host, args.local, args.duration, args.interval)
+    if args.command == "stop":
+        return stop(args.session)
     if args.command == "list":
-        sessions = load_sessions()
         now = datetime.now(timezone.utc).timestamp()
-        for session, s in sorted(sessions.items()):
-            print(session, s["host"] or f"local:{s['db']}", "running" if s["end"] > now else "done")
+        for session, s in sorted(load_sessions().items()):
+            # only sessions that should still run are checked: a sampler that died is told apart from a running one
+            status = "done" if s["end"] <= now else "running" if not run(s["host"], s.get("db"), f"cd ~/{REMOTE_DIR} && {ALIVE.format(session=session)}").returncode else "stopped"
+            print(session, s["host"] or f"local:{s['db']}", status)
         return
     if args.command == "clean":
         return clean(args.sessions, args.all)
@@ -151,7 +183,8 @@ def main() -> None:
         file = Path(args.target).expanduser() if args.target else None
         if not (file and file.is_file()):
             file = DATA_DIR / f"{args.target or max(load_sessions(), default='')}.csv"
-            if not file.exists():
+            # a .pid file: fetched while still sampling, so there is more now
+            if not file.exists() or file.with_suffix(".pid").exists():
                 file = fetch(args.target, None)
     df = analysis.load(file)
     if not args.html:

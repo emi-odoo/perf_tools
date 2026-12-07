@@ -1,6 +1,6 @@
 # perf-pg-activity
 
-See what keeps an Odoo database busy right now. `perf-pg-activity` takes a snapshot of `pg_stat_activity` every 50 ms for 10 minutes, on a server over SSH or on a local database. It then ranks the SQL statements by the database time they used and by their longest run. It also lists what the active sessions were waiting on and the sessions that stayed *idle in transaction*.
+See what keeps an Odoo database busy right now. `perf-pg-activity` takes a snapshot of `pg_stat_activity` every 50 ms for 10 minutes, on a server over SSH or on a local database. It then ranks the SQL statements by the database time they used and by their longest run. It also lists what the active sessions were waiting on, which sessions blocked them on a lock, and the sessions that stayed *idle in transaction*.
 
 For exact call counts, `stats` reads `pg_stat_statements` when that extension is available.
 
@@ -19,10 +19,11 @@ Needs Python ≥ 3.10, plus `bash`, `nohup` and `psql` where the sampler runs. F
 ```sh
 perf-pg-activity start 12345678@my-project.odoo.com   # start a 10 min sampler on the server, print its session id, return
 perf-pg-activity start --local mydb -d 120            # or sample the local database mydb for 2 min
+perf-pg-activity stop                                 # stop the last session before its end
 perf-pg-activity fetch                                # download the last session and analyze it
 perf-pg-activity fetch 20261207T092656 -n 50          # a given session, list 50 statements
-perf-pg-activity list                                 # sessions started, with host and running / done
-perf-pg-activity clean 20261207T092656                # delete a session's CSVs and report, on your PC and on the server
+perf-pg-activity list                                 # sessions started, with host and running / stopped / done
+perf-pg-activity clean 20261207T092656                # delete a session's files and report, on your PC and on the server
 perf-pg-activity clean --all                          # same for every finished session
 perf-pg-activity analyze                              # analyze the last session again (fetches it if not done yet)
 perf-pg-activity analyze --html                       # same, as an interactive HTML report in the browser
@@ -35,11 +36,11 @@ perf-pg-activity stats 12345678@my-project.odoo.com   # exact calls / times from
 | `start`, `stats` | `HOST` or `--local DB` | | an SSH host, or a local database |
 | `start` | `-d, --duration` | 600 | seconds to sample |
 | `start` | `-i, --interval` | 0.05 | seconds between samples |
-| `fetch` | `-o, --output` | `~/.perf-pg-activity/<session>.csv` | local CSV |
+| `fetch` | `-o, --output` | `~/.perf-pg-activity` | local directory for the session's files |
 | `fetch`, `analyze`, `stats` | `-n, --top` | 20 | statements to list |
 | `fetch`, `analyze` | `--html` | | write `~/.perf-pg-activity/reports/<session>.html` and open it, instead of the text report |
 
-`start` first checks that `psql` connects. It then launches the sampler with `nohup` and returns, so you can close the terminal or the connection. The session id is the UTC start time. Fetching a session that is still running gives a partial result and says how long is left; fetch again later for the rest.
+`start` first checks that `psql` connects. It then launches the sampler with `nohup` and returns, so you can close the terminal or the connection. The session id is the UTC start time. `stop` ends the sampling early. Fetching a session that is still running gives a partial result and says how long is left; `analyze` fetches it again until it is done. If `psql` reported errors while sampling (e.g. the connection was killed), `fetch` prints them, and `list` shows a sampler that died before its end as `stopped`.
 
 ### Trying it locally
 
@@ -54,10 +55,10 @@ psql mydb -c 'CREATE EXTENSION pg_stat_statements'
 
 ### Where the data goes
 
-- **Where the sampler runs** (the server's `~`, or yours with `--local`): `~/perf-pg-activity/<session>.csv`, plus `errors.log` for psql errors.
-- **Locally**: `~/.perf-pg-activity/<session>.csv` for fetched CSVs, `reports/<session>.html` for HTML reports, and `sessions.json` (session → host or local database, end time), which is what `fetch`, `list` and `clean` read.
+- **Where the sampler runs** (the server's `~`, or yours with `--local`): `~/perf-pg-activity/<session>.*`: the samples (`.csv`), psql errors (`.err`) and the sampler's process id (`.pid`).
+- **Locally**: the same files, fetched (compressed) into `~/.perf-pg-activity/`, `reports/<session>.html` for HTML reports, and `sessions.json` (session → host or local database, end time), which is what `fetch`, `list` and `clean` read. A `.pid` file there means the session was fetched while still sampling.
 
-**These files contain customer data.** The `query` column holds the real queries with their values (names, emails, amounts in `WHERE` clauses), and the HTML report embeds them. Treat them like a database extract and delete them when you are done with `clean`. It removes the server's CSV, your local CSV and the HTML report, then forgets the session. It doesn't touch a session that is still sampling (the sampler would keep writing to a deleted file) or files saved elsewhere with `fetch -o`. If the server can't be reached, your local files are still deleted and the session stays listed, so you can run `clean` again later.
+**These files contain customer data.** The `query` column holds the real queries with their values (names, emails, amounts in `WHERE` clauses), and the HTML report embeds them. Treat them like a database extract and delete them when you are done with `clean`. It removes the session's files on the server, your local copies and the HTML report, then forgets the session. It doesn't touch a session that is still sampling (the sampler would keep writing to a deleted file) or files saved elsewhere with `fetch -o`. If the server can't be reached, your local files are still deleted and the session stays listed, so you can run `clean` again later.
 
 One `psql` connection runs all the samples. Opening a connection per sample would take longer than the 50 ms interval. 10 minutes at 50 ms is 12,000 samples. A quiet database writes one short marker row per sample. A busy one writes a row per busy session, with up to 1 KB of query text each, so expect tens of MB.
 
@@ -76,7 +77,7 @@ A sample is a snapshot of what is running at that instant. If a query takes `d` 
 
 ### `fetch` / `analyze`
 
-Each sample records the sessions of the database that are not `idle`: their state, wait event, how long their transaction and statement have been running, and the statement text. Statements are grouped once their literals are masked, so `id = 7` and `id = 8` count as one: numbers and strings become `?`, and lists become `(?)`.
+Each sample records the sessions of the database that are not `idle`: their state, wait event, the sessions blocking them on a lock, how long their transaction and statement have been running, how long they have been in their current state, and the statement text. Statements are grouped once their literals are masked, so `id = 7` and `id = 8` count as one: numbers and strings become `?`, and lists and multi-row `VALUES` become `(?)`.
 
 - **Header**: time range, number of samples and their actual spacing, and the average and peak number of active sessions. An average close to the number of workers or CPUs means the database is the bottleneck.
 - **Top statements by database time** and **by longest run seen** (sessions in state `active`):
@@ -86,9 +87,10 @@ Each sample records the sessions of the database that are not `idle`: their stat
   - `lock_waits`: samples where it was waiting on a lock.
   - `share`: share of the total `db_time_s`.
 - **Wait events**: what active sessions were waiting on. `CPU` means not waiting, i.e. running. `Lock` points to row or table contention (e.g. concurrent crons and users writing the same records). `IO` means reading from disk.
-- **Idle in transaction**: sessions that opened a transaction and did nothing for a while. They hold locks and block vacuum. The last statement shown is the last one they ran.
+- **Lock waits, by blocking session**: time spent waiting on a lock, per waiting statement and the session that blocked it: its state and its current statement, or its last one if it was idle in transaction. That statement isn't always the one that took the lock: it may have been taken earlier in the transaction.
+- **Idle in transaction**: sessions that opened a transaction and did nothing for a while. They hold locks and block vacuum. `idle_s` is the longest time a session stayed idle, `xact_s` how long its transaction had been open then. The last statement shown is the last one they ran.
 
-Postgres truncates the statement text to `track_activity_query_size` (1024 characters by default), and the report cuts it to 160. The full text is in the `query` column of the CSV.
+Postgres truncates the statement text to `track_activity_query_size` (1024 characters by default), and the report cuts it to 160. The full text is in the `query` column of the CSV. A statement long enough to be truncated can be cut at a different point in each run (its literals differ in length), so it may show up as several rows.
 
 ### HTML report (`--html`)
 
@@ -98,10 +100,11 @@ This is a single offline file in the style of the perf-logs report. It embeds ev
 - **Tiles**: DB time, average and peak active sessions, and the share of time spent waiting on locks.
 - **Timeline** of active sessions, to spot spikes such as a cron starting.
 - **Statements table**: rank it by DB time, longest run, runs seen or lock waits by clicking a column header.
-- **Statement detail**: click a statement to chart only that statement and see the **real query of its longest run** with its values. *Copy EXPLAIN* puts `EXPLAIN (ANALYZE, BUFFERS) <query>;` on the clipboard, ready to run on a copy of the database.
-- **Wait events** and **idle in transaction** sessions, as in the text report.
+- **Top statements chart**: the top 5 / 10 / 20 statements as bars of the measure the table is ranked by, over the selected time range. Click a bar to select its statement.
+- **Statement detail**: click a statement to see the **real query of its longest run** with its values. The tiles, chart, wait events, lock waits and idle in transaction sessions then cover that statement alone; the statements table stays whole. *Copy EXPLAIN* puts `EXPLAIN (ANALYZE, BUFFERS) <query>;` on the clipboard, ready to run on a copy of the database.
+- **Wait events**, **idle in transaction** sessions and **lock waits by blocking session**, as in the text report.
 
-Printing it (Ctrl+P) hides the filters.
+Printing it (Ctrl+P) hides the filters and keeps a section explaining how the figures are computed, so it can be sent to a customer as is.
 
 ### `stats`
 

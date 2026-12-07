@@ -4,10 +4,14 @@ from pathlib import Path
 
 import pandas as pd
 
-COLUMNS = ["ts", "pid", "application_name", "state", "wait_event_type", "wait_event", "xact_seconds", "query_seconds", "query_start", "query"]
-# now() is the same for all rows of a sample, but it predates queries started during it: durations use clock_timestamp()
+COLUMNS = ["ts", "pid", "application_name", "state", "wait_event_type", "wait_event", "xact_seconds", "query_seconds",
+           "state_seconds", "query_start", "blocked_by", "query"]
+# now() is the same for all rows of a sample, but it predates queries started during it: durations use clock_timestamp().
+# pg_blocking_pids() is slow, so it only runs for sessions waiting on a lock.
 SQL = """SELECT now(), pid, application_name, state, wait_event_type, wait_event,
-extract(epoch FROM clock_timestamp() - xact_start), extract(epoch FROM clock_timestamp() - query_start), query_start, query
+extract(epoch FROM clock_timestamp() - xact_start), extract(epoch FROM clock_timestamp() - query_start),
+extract(epoch FROM clock_timestamp() - state_change), query_start,
+CASE WHEN wait_event_type = 'Lock' THEN array_to_string(pg_blocking_pids(pid), ' ') END, query
 FROM (VALUES (1)) AS sample(marker)
 LEFT JOIN pg_stat_activity ON datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'"""
 # exact per statement counters, cumulated since the extension was last reset; total_time & co are their PG < 13 names
@@ -17,14 +21,17 @@ NORMALIZE = [
     (r"'(?:[^']|'')*'", "?"),
     (r"\b\d+(?:\.\d+)?\b", "?"),
     (r"[(\[]\s*\?(?:\s*,\s*\?)*\s*[)\]]", "(?)"),
+    # multi-row VALUES: Odoo batches inserts in varying sizes
+    (r"\(\?\)(?:\s*,\s*\(\?\))+", "(?)"),
     (r"\s+", " "),
 ]
 
 
 def load(path: Path) -> pd.DataFrame:
     # explicit: a text column that is empty in every row would otherwise be read as float
-    text = {c: "string" for c in ("application_name", "state", "wait_event_type", "wait_event", "query")}
-    df = pd.read_csv(path, parse_dates=["ts", "query_start"], dtype=text)
+    text = {c: "string" for c in ("application_name", "state", "wait_event_type", "wait_event", "blocked_by", "query")}
+    # ISO8601: Postgres drops a zero fractional second, so the timestamps don't all have the same format
+    df = pd.read_csv(path, parse_dates=["ts", "query_start"], date_format="ISO8601", dtype=text)
     statement = df["query"].fillna("")
     for pattern, repl in NORMALIZE:
         statement = statement.str.replace(pattern, repl, regex=True)
@@ -53,8 +60,19 @@ def report(df: pd.DataFrame, top: int) -> str:
     by_statement.index = by_statement.index.str.slice(0, 160)
     concurrency = active.groupby("ts").size()
     waits = active.fillna({"wait_event_type": "CPU", "wait_event": "-"}).groupby(["wait_event_type", "wait_event"]).size().nlargest(10)
-    idle_xact = df[df["state"].str.startswith("idle in transaction", na=False)].groupby("pid").agg(
-        seconds=("xact_seconds", "max"), last_statement=("statement", "last")).nlargest(10, "seconds")
+    # a lock waiter's blockers are in the same sample: they hold a transaction, so they are not idle
+    blockers = df.assign(blocker=df["pid"].astype(str))[["ts", "blocker", "state", "statement"]]
+    waits_on = (active.assign(blocker=active["blocked_by"].str.split()).explode("blocker").dropna(subset=["blocker"])
+                .merge(blockers, on=["ts", "blocker"], how="left", suffixes=("", "_blocker")))
+    blocking = waits_on.groupby([
+        waits_on["statement"].str.slice(0, 80).rename("waiting"),
+        waits_on["state_blocker"].fillna("?").rename("blocker_state"),
+        waits_on["statement_blocker"].fillna("?").str.slice(0, 80).rename("blocking"),
+    ]).size().mul(seconds).rename("wait_s").nlargest(10)
+    idle = df[df["state"].str.startswith("idle in transaction", na=False)]
+    idle = idle.loc[idle.groupby("pid")["state_seconds"].idxmax()].nlargest(10, "state_seconds")
+    idle = pd.DataFrame({"idle_s": idle["state_seconds"], "xact_s": idle["xact_seconds"],
+                         "last_statement": idle["statement"].str.slice(0, 120)}).set_axis(idle["pid"])
     return "\n\n".join([
         f"{ts.iloc[0]} → {ts.iloc[-1]} · {samples} samples every ~{seconds * 1000:.0f} ms · "
         f"active sessions: {len(active) / max(samples, 1):.1f} on average, {concurrency.max() if len(concurrency) else 0} at peak",
@@ -66,8 +84,10 @@ def report(df: pd.DataFrame, top: int) -> str:
         " it is not a call count. For exact calls, use: perf-pg-activity stats HOST",
         "Wait events of active sessions (CPU = not waiting):",
         waits.to_string(),
-        "Longest idle in transaction sessions:",
-        idle_xact.to_string(float_format="{:.1f}".format) if len(idle_xact) else "none",
+        "Lock waits, by blocking session (its current statement, or its last one if idle in transaction):",
+        blocking.to_string(float_format="{:.1f}".format) if len(blocking) else "none",
+        "Longest idle in transaction sessions (idle_s: idle for, xact_s: transaction open for):",
+        idle.to_string(float_format="{:.1f}".format) if len(idle) else "none",
     ])
 
 
@@ -94,23 +114,26 @@ def html(df: pd.DataFrame, source: str) -> str:
     """Self-contained HTML report: the page aggregates the sampled rows itself so it can be filtered."""
     # not astype("int64"): its unit depends on the parsed resolution (ns, us...)
     ms = lambda s: ((pd.to_datetime(s, utc=True) - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(milliseconds=1)).tolist()
-    busy = df.dropna(subset=["pid"]).fillna({"query_seconds": 0, "xact_seconds": 0})
+    nulls = lambda s: s.astype(object).where(s.notna(), None).tolist()
+    busy = df.dropna(subset=["pid"]).fillna({"query_seconds": 0, "xact_seconds": 0, "state_seconds": 0})
     statement, statements = pd.factorize(busy["statement"])
     wait, waits = pd.factorize((busy["wait_event_type"] + ": " + busy["wait_event"]).fillna("CPU"))
     state, states = pd.factorize(busy["state"].fillna("?"))
-    # the real query of each statement's longest run, values included, so it can be EXPLAINed as is
-    examples = busy.loc[busy.groupby("statement")["query_seconds"].idxmax()].set_index("statement")["query"].reindex(statements)
+    active = busy[busy["state"] == "active"]
+    # the real query of each statement's longest active run, values included, so it can be EXPLAINed as is
+    examples = active.loc[active.groupby("statement")["query_seconds"].idxmax()].set_index("statement")["query"].reindex(statements)
     samples = df["ts"].drop_duplicates().sort_values()
     data = {
         "source": source,
         "spacing": samples.diff().median().total_seconds() if len(samples) > 1 else 0,
         "samples": ms(samples),
         "statements": statements.tolist(),
-        "examples": examples.tolist(),
+        "examples": nulls(examples),
         "waits": waits.tolist(),
         "states": states.tolist(),
         "rows": list(zip(ms(busy["ts"]), statement.tolist(), busy["pid"].astype(int).tolist(), ms(busy["query_start"].fillna(busy["ts"])),
-                         busy["query_seconds"].round(3).tolist(), wait.tolist(), state.tolist(), busy["xact_seconds"].round(3).tolist())),
+                         busy["query_seconds"].round(3).tolist(), wait.tolist(), state.tolist(), busy["xact_seconds"].round(3).tolist(),
+                         busy["state_seconds"].round(3).tolist(), nulls(busy["blocked_by"]))),
     }
     # "<" escaped so no logged query can close or confuse the <script> tag
     payload = json.dumps(data).replace("<", "\\u003c")
