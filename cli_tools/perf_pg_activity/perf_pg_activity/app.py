@@ -90,10 +90,10 @@ class PerfPgActivityApp(App):
 
     @work(thread=True, exclusive=True, group="refresh")
     def action_refresh(self) -> None:
-        sessions = cli.load_sessions()
-        # status asks the server about each session that should still run: done off the UI thread
-        rows = [(session, s, cli.status(session, s)) for session, s in sorted(sessions.items(), reverse=True)]
-        self.call_from_thread(self.show_sessions, rows)
+        sessions = sorted(cli.load_sessions().items(), reverse=True)
+        # status asks the server about each session that should still run: list them first, then the statuses
+        self.call_from_thread(self.show_sessions, [(session, s, "…") for session, s in sessions])
+        self.call_from_thread(self.show_sessions, [(session, s, cli.status(session, s)) for session, s in sessions])
 
     def show_sessions(self, rows: list) -> None:
         table = self.query_one(DataTable)
@@ -103,7 +103,7 @@ class PerfPgActivityApp(App):
         for session, s, status in rows:
             started = datetime.strptime(session + "+0000", "%Y%m%dT%H%M%S%z").astimezone()
             table.add_row(session, f"{started:%Y-%m-%d %H:%M:%S}", cli.target(s), f"{datetime.fromtimestamp(s['end']):%H:%M:%S}",
-                          Text(status, style=colors[status]), key=session)
+                          Text(status, style=colors.get(status, "dim")), key=session)
         if selected in table.rows:
             table.move_cursor(row=table.get_row_index(selected))
 

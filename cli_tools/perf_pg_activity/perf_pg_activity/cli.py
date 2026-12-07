@@ -68,9 +68,9 @@ def run(host: str | None, db: str | None, script: str) -> subprocess.CompletedPr
     if db:
         cmd, env = ["bash", "-s"], {**os.environ, "PGDATABASE": db}
     else:
-        # BatchMode: fail instead of hanging on a password prompt nobody can answer;
+        # BatchMode / ConnectTimeout: fail instead of hanging on a password prompt or a host that doesn't answer;
         # accept-new: every odoo.sh build has a new hostname, so trust unseen host keys (changed ones are still refused)
-        cmd, env = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", host, "bash -s"], None
+        cmd, env = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new", host, "bash -s"], None
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as proc:
         RUNNING.add(proc)
         if QUITTING.is_set():
