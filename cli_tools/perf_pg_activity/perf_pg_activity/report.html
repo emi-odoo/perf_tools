@@ -67,8 +67,9 @@
   .hbar .fill { display: block; height: 14px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--series); }
   .hbar .value { color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
   .method ul + h2 { margin-top: 20px; }
-  .method ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; color: var(--ink-2); }
-  .method strong { color: var(--ink); font-weight: 600; }
+  a { color: var(--series); }
+  .method ul, #key ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; color: var(--ink-2); }
+  .method strong, #key strong { color: var(--ink); font-weight: 600; }
   #tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.15); font-size: 12px; }
   #tip strong { display: block; font-size: 14px; }
   #tip span { color: var(--ink-2); }
@@ -101,6 +102,16 @@
     <h1>Database activity</h1>
     <p class="sub" id="sub"></p>
   </header>
+  <section class="card" id="key">
+    <h2>Reading this report</h2>
+    <ul>
+      <li><strong>DB time</strong> ranks statements reliably, whether they are slow, frequent, or both.</li>
+      <li><strong>Longest run</strong> is exact to within <span class="spacing"></span> for runs longer than that; the duration of a shorter run is unknown.</li>
+      <li><strong>Runs seen</strong> is not a call count: short statements are under-counted, so DB time ÷ Runs seen is not their average.</li>
+      <li><strong>Why</strong> a statement is slow takes <code>EXPLAIN (ANALYZE, BUFFERS)</code> on its query: this report has no execution plans.</li>
+    </ul>
+    <p class="hint"><a href="#can-tell">What this report can and can't tell</a>, and how the figures are computed, are at the end of the page.</p>
+  </section>
   <form class="filters" id="filters" onsubmit="return false">
     <label>From <input type="datetime-local" step="1" id="from"></label>
     <label>To <input type="datetime-local" step="1" id="to"></label>
@@ -148,6 +159,34 @@
     <p class="hint">The blocking statement is the one the blocking session was running, or its last one if it was idle in transaction: the lock may have been taken earlier in its transaction.</p>
   </section>
   <section class="card method">
+    <h2 id="can-tell">What this report can tell</h2>
+    <ul>
+      <li><strong>Where the database spends its time.</strong> A statement is caught in proportion to the total time it runs: one that runs 1,000 times for 5 ms and one that runs once for 5 s both show about 5 s of DB time. The DB time ranking holds over the whole session, whether a statement is slow, frequent, or both.</li>
+      <li><strong>Which statements are slow.</strong> Any run longer than <span class="spacing"></span> is caught, and its duration is known to within <span class="spacing"></span>, so Longest run is reliable for them.</li>
+      <li><strong>Rare and slow, or frequent and fast.</strong> Compare DB time with Runs seen and Longest run:
+        <ul>
+          <li>high DB time over many runs, each a bit slow: a statement worth speeding up because it runs often;</li>
+          <li>high DB time over a few runs with a long Longest run: rare but heavy, e.g. a report;</li>
+          <li>high DB time with a Longest run of a few milliseconds: each run is fast, but it is called very often.</li>
+        </ul>
+      </li>
+      <li><strong>What the database was waiting on</strong>: CPU, reading data, or locks, as a share of the total.</li>
+      <li><strong>Who blocks whom</strong>: for every lock wait longer than <span class="spacing"></span>, which session held the lock and what that session was running.</li>
+      <li><strong>Transactions left open</strong>: sessions idle with a transaction open, a sign that slow Python code (an external call, a PDF) runs between two queries while holding locks.</li>
+      <li><strong>Load over time</strong>: how many statements ran at once, and when the peaks were.</li>
+    </ul>
+    <h2>What it can't tell</h2>
+    <ul>
+      <li><strong>The duration of a short run.</strong> A run shorter than <span class="spacing"></span> is caught once or not at all, so all we know is that it was shorter than that. For longer runs, the last snapshot gives a lower bound: the run may have lasted up to <span class="spacing"></span> longer, never shorter.</li>
+      <li><strong>How many times a statement ran.</strong> Runs seen counts only the runs a snapshot caught, so short statements are under-counted: a statement seen 300 times with runs of 6 ms or less likely ran over a thousand times. Its DB time is still right. <code>perf-pg-activity stats</code> gives exact call counts when <code>pg_stat_statements</code> is installed.</li>
+      <li><strong>The average time per run.</strong> DB time ÷ Runs seen overstates it for short statements, since their short runs are the ones missed.</li>
+      <li><strong>The spread of durations.</strong> The report gives the longest run, not whether most runs were fast and one was slow.</li>
+      <li><strong>Why a statement is slow.</strong> There is no execution plan, rows read or indexes used: that needs <code>EXPLAIN (ANALYZE, BUFFERS)</code> on the query.</li>
+      <li><strong>All the values used.</strong> Statements are grouped with their values shown as <code>?</code>. A report that is not anonymized gives the real queries of a statement's longest runs only; an anonymized one gives none. Queries longer than 1,024 characters are cut off.</li>
+      <li><strong>The exact cause of a lock.</strong> For a blocked statement, the report shows what the blocking session was running at that moment: the lock may have been taken by an earlier statement of its transaction.</li>
+      <li><strong>What Python was doing.</strong> Time spent in Odoo between queries is invisible, except as idle in transaction.</li>
+      <li><strong>Anything outside the time range</strong> shown at the top of the page.</li>
+    </ul>
     <h2>How the sampling works</h2>
     <ul>
       <li><strong>One query, repeated.</strong> A small shell loop ran next to the database (on the server over SSH, or locally) and sent the same query on PostgreSQL's <code>pg_stat_activity</code> view to a single <code>psql</code> connection at a fixed interval, appending each answer to a CSV file. It ran in the background, independently of the connection that started it. One connection serves the whole session: opening one per snapshot would cost more than the snapshots themselves.</li>

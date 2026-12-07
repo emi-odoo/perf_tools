@@ -118,7 +118,7 @@ This is a single offline file in the style of the perf-logs report. It embeds ev
 - **Statement detail**: click a statement to see the **real queries of its 5 longest runs** (distinct texts) with their values. The tiles, chart, wait events, lock waits and idle in transaction sessions then cover that statement alone; the statements table stays whole. Each has a *Copy EXPLAIN* button that puts `EXPLAIN (ANALYZE, BUFFERS) <query>;` on the clipboard, ready to run on a copy of the database.
 - **Wait events**, **idle in transaction** sessions and **lock waits by blocking session**, as in the text report.
 
-Printing it (Ctrl+P) hides the filters and keeps a section explaining how the figures are computed, so it can be sent to a customer as is.
+Printing it (Ctrl+P) hides the filters and keeps a section on what the report can and can't tell and how the figures are computed, so it can be sent to a customer as is.
 
 ### `stats`
 
