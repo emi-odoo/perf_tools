@@ -78,7 +78,8 @@
   /* an empty bottom margin box replaces the browser's file:/// footer */
   @page { @bottom-left { content: ""; } }
   @media print {
-    body { background: #fff; padding: 0; }
+    /* browsers drop background colours when printing unless told otherwise: legend swatches and bars are backgrounds */
+    body { background: #fff; padding: 0; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
     .filters, .ui, #tip { display: none !important; }
     /* a chart per page, the first one under the header and tiles */
     .graph { break-inside: avoid; }
