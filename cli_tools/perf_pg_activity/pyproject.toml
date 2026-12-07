@@ -14,3 +14,6 @@ perf-pg-activity = "perf_pg_activity.cli:main"
 
 [tool.setuptools]
 packages = ["perf_pg_activity"]
+
+[tool.setuptools.package-data]
+perf_pg_activity = ["report.html"]

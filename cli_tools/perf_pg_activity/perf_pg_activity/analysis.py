@@ -1,12 +1,17 @@
+import json
+from importlib.resources import files
 from pathlib import Path
 
 import pandas as pd
 
 COLUMNS = ["ts", "pid", "application_name", "state", "wait_event_type", "wait_event", "xact_seconds", "query_seconds", "query_start", "query"]
+# now() is the same for all rows of a sample, but it predates queries started during it: durations use clock_timestamp()
 SQL = """SELECT now(), pid, application_name, state, wait_event_type, wait_event,
-extract(epoch FROM now() - xact_start), extract(epoch FROM now() - query_start), query_start, query
-FROM pg_stat_activity
-WHERE datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'"""
+extract(epoch FROM clock_timestamp() - xact_start), extract(epoch FROM clock_timestamp() - query_start), query_start, query
+FROM (VALUES (1)) AS sample(marker)
+LEFT JOIN pg_stat_activity ON datname = current_database() AND pid <> pg_backend_pid() AND state <> 'idle'"""
+# exact per statement counters, cumulated since the extension was last reset; total_time & co are their PG < 13 names
+STATEMENTS_SQL = """SELECT s.* FROM pg_stat_statements s JOIN pg_database d ON d.oid = s.dbid WHERE d.datname = current_database()"""
 # literals differ between executions of the same statement, so they are masked to group them
 NORMALIZE = [
     (r"'(?:[^']|'')*'", "?"),
@@ -17,7 +22,9 @@ NORMALIZE = [
 
 
 def load(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path, parse_dates=["ts", "query_start"])
+    # explicit: a text column that is empty in every row would otherwise be read as float
+    text = {c: "string" for c in ("application_name", "state", "wait_event_type", "wait_event", "query")}
+    df = pd.read_csv(path, parse_dates=["ts", "query_start"], dtype=text)
     statement = df["query"].fillna("")
     for pattern, repl in NORMALIZE:
         statement = statement.str.replace(pattern, repl, regex=True)
@@ -25,34 +32,86 @@ def load(path: Path) -> pd.DataFrame:
 
 
 def report(df: pd.DataFrame, top: int) -> str:
-    if df.empty:
-        return "No busy session was seen: the database was idle at every sample."
+    # every sample writes a row, a marker without pid when no session is busy, so the sample count and spacing are exact
     ts = df["ts"].drop_duplicates().sort_values()
-    # a sample without busy session writes no row: the smallest gap is the real spacing, and the span gives the sample count
-    seconds = ts.diff().min().total_seconds() if len(ts) > 1 else 0
-    samples = round((ts.iloc[-1] - ts.iloc[0]).total_seconds() / seconds) + 1 if seconds else len(ts)
+    samples = len(ts)
+    seconds = ts.diff().median().total_seconds() if samples > 1 else 0
+    df = df.dropna(subset=["pid"]).astype({"pid": int})
+    if df.empty:
+        return f"No busy session was seen in {samples} samples: the database was idle at every one."
     active = df[df["state"] == "active"]
     executions = active.groupby(["pid", "query_start"]).agg(statement=("statement", "first"), seconds=("query_seconds", "max"))
     by_statement = pd.DataFrame({
         # each sample a statement shows up in stands for one interval of database time
         "db_time_s": active.groupby("statement").size() * seconds,
-        "executions": executions.groupby("statement").size(),
+        "runs_seen": executions.groupby("statement").size(),
         "max_s": executions.groupby("statement")["seconds"].max(),
         "lock_waits": active[active["wait_event_type"] == "Lock"].groupby("statement").size(),
     }).fillna(0).sort_values("db_time_s", ascending=False)
     by_statement["share"] = (by_statement["db_time_s"] / by_statement["db_time_s"].sum()).map("{:.1%}".format)
+    by_statement = by_statement.astype({"runs_seen": int, "lock_waits": int})
     by_statement.index = by_statement.index.str.slice(0, 160)
     concurrency = active.groupby("ts").size()
     waits = active.fillna({"wait_event_type": "CPU", "wait_event": "-"}).groupby(["wait_event_type", "wait_event"]).size().nlargest(10)
     idle_xact = df[df["state"].str.startswith("idle in transaction", na=False)].groupby("pid").agg(
         seconds=("xact_seconds", "max"), last_statement=("statement", "last")).nlargest(10, "seconds")
     return "\n\n".join([
-        f"{df['ts'].min()} → {df['ts'].max()} · {samples} samples every ~{seconds:g} s · "
+        f"{ts.iloc[0]} → {ts.iloc[-1]} · {samples} samples every ~{seconds * 1000:.0f} ms · "
         f"active sessions: {len(active) / max(samples, 1):.1f} on average, {concurrency.max() if len(concurrency) else 0} at peak",
         f"Top {top} statements by database time (samples × interval):",
-        by_statement.head(top).astype({c: int for c in ("executions", "lock_waits")}).to_string(float_format="{:.1f}".format),
+        by_statement.head(top).to_string(float_format="{:.1f}".format),
+        f"Top {top} statements by longest run seen (exact to one interval):",
+        by_statement.nlargest(top, "max_s").to_string(float_format="{:.1f}".format),
+        f"runs_seen counts every run longer than ~{seconds * 1000:.0f} ms, but only a fraction (duration / interval) of the shorter ones:"
+        " it is not a call count. For exact calls, use: perf-pg-activity stats HOST",
         "Wait events of active sessions (CPU = not waiting):",
         waits.to_string(),
         "Longest idle in transaction sessions:",
         idle_xact.to_string(float_format="{:.1f}".format) if len(idle_xact) else "none",
     ])
+
+
+def statements_report(df: pd.DataFrame, top: int) -> str:
+    df = df.rename(columns={"total_time": "total_exec_time", "mean_time": "mean_exec_time", "max_time": "max_exec_time"})
+    df = pd.DataFrame({
+        "calls": df["calls"],
+        "total_s": df["total_exec_time"] / 1000,
+        "mean_ms": df["mean_exec_time"],
+        "max_ms": df["max_exec_time"],
+        "rows": df["rows"],
+    }).set_axis(df["query"].str.replace(r"\s+", " ", regex=True).str.slice(0, 160)).rename_axis("statement")
+    df["share"] = (df["total_s"] / df["total_s"].sum()).map("{:.1%}".format)
+    table = lambda column: df.nlargest(top, column).to_string(float_format="{:.1f}".format)
+    return "\n\n".join([
+        f"{len(df)} statements, {df['calls'].sum():,} calls since pg_stat_statements was last reset",
+        f"Top {top} by total time:", table("total_s"),
+        f"Top {top} by calls:", table("calls"),
+        f"Top {top} by mean time:", table("mean_ms"),
+    ])
+
+
+def html(df: pd.DataFrame, source: str) -> str:
+    """Self-contained HTML report: the page aggregates the sampled rows itself so it can be filtered."""
+    # not astype("int64"): its unit depends on the parsed resolution (ns, us...)
+    ms = lambda s: ((pd.to_datetime(s, utc=True) - pd.Timestamp(0, tz="UTC")) // pd.Timedelta(milliseconds=1)).tolist()
+    busy = df.dropna(subset=["pid"]).fillna({"query_seconds": 0, "xact_seconds": 0})
+    statement, statements = pd.factorize(busy["statement"])
+    wait, waits = pd.factorize((busy["wait_event_type"] + ": " + busy["wait_event"]).fillna("CPU"))
+    state, states = pd.factorize(busy["state"].fillna("?"))
+    # the real query of each statement's longest run, values included, so it can be EXPLAINed as is
+    examples = busy.loc[busy.groupby("statement")["query_seconds"].idxmax()].set_index("statement")["query"].reindex(statements)
+    samples = df["ts"].drop_duplicates().sort_values()
+    data = {
+        "source": source,
+        "spacing": samples.diff().median().total_seconds() if len(samples) > 1 else 0,
+        "samples": ms(samples),
+        "statements": statements.tolist(),
+        "examples": examples.tolist(),
+        "waits": waits.tolist(),
+        "states": states.tolist(),
+        "rows": list(zip(ms(busy["ts"]), statement.tolist(), busy["pid"].astype(int).tolist(), ms(busy["query_start"].fillna(busy["ts"])),
+                         busy["query_seconds"].round(3).tolist(), wait.tolist(), state.tolist(), busy["xact_seconds"].round(3).tolist())),
+    }
+    # "<" escaped so no logged query can close or confuse the <script> tag
+    payload = json.dumps(data).replace("<", "\\u003c")
+    return files(__package__).joinpath("report.html").read_text().replace("__DATA__", payload)
