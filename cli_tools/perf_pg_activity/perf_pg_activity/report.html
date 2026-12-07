@@ -73,6 +73,9 @@
   @media print {
     body { background: #fff; padding: 0; }
     .filters, .ui, #tip, button { display: none !important; }
+    /* a chart per page, the first one under the header and tiles */
+    .graph { break-inside: avoid; }
+    .graph ~ .graph, .method { break-before: page; }
     .method li { break-inside: avoid; }
     /* break-word, not anywhere: a column can't shrink below its longest word */
     td.text { overflow-wrap: break-word; }
@@ -101,7 +104,7 @@
     <label>Chart <select id="top"><option value="5">Top 5</option><option value="10" selected>Top 10</option><option value="20">Top 20</option></select></label>
   </form>
   <section class="tiles" id="tiles"></section>
-  <section class="card">
+  <section class="card graph">
     <h2 id="chart-title"></h2>
     <svg id="chart" role="img"></svg>
     <p class="hint ui">Click a statement in the table or the top chart to see when it ran and the real query of its longest run; click it again to go back.</p>
@@ -111,7 +114,7 @@
     <p class="hint">Real query of the longest run seen, values included. Run it with <code>EXPLAIN (ANALYZE, BUFFERS)</code> on a copy of the database.</p>
     <pre id="example"></pre>
   </section>
-  <section class="card">
+  <section class="card graph">
     <h2 id="top-title"></h2>
     <div id="top-chart" role="list"></div>
   </section>

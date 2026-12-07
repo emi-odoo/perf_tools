@@ -80,6 +80,9 @@
   @media print {
     body { background: #fff; padding: 0; }
     .filters, .ui, #tip { display: none !important; }
+    /* a chart per page, the first one under the header and tiles */
+    .graph { break-inside: avoid; }
+    .graph ~ .graph, .method { break-before: page; }
     .method li { break-inside: avoid; }
     .card { border-color: #ddd; }
     .tiles { grid-template-columns: repeat(4, 1fr); }
@@ -113,17 +116,17 @@
     <label>Chart <select id="top"><option value="5">Top 5</option><option value="10" selected>Top 10</option><option value="20">Top 20</option><option value="0">All</option></select></label>
   </form>
   <section class="tiles" id="tiles"></section>
-  <section class="card">
+  <section class="card graph">
     <h2 id="chart-title"></h2>
     <svg id="chart" class="chart" role="img"></svg>
     <p class="hint ui">Click a route in the table or the top chart to see its own daily trend; click it again to go back.</p>
   </section>
-  <section class="card">
+  <section class="card graph">
     <h2 id="hours-title"></h2>
     <div class="legend" id="legend"></div>
     <svg id="hours" class="chart" role="img"></svg>
   </section>
-  <section class="card">
+  <section class="card graph">
     <h2 id="top-title"></h2>
     <div id="top-chart" role="list"></div>
   </section>
