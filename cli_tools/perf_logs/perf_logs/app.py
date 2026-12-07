@@ -47,7 +47,7 @@ def lower(label: str) -> str:
 
 
 class PerfLogsApp(App):
-    TITLE = "perf-logs"
+    TITLE = "Log Analyzer"
     CSS = """
     .form { height: auto; padding: 1 2 0 2; }
     .form Label { width: 14; padding-top: 1; }
