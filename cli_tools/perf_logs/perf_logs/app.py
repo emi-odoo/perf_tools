@@ -1,6 +1,7 @@
 import argparse
 import asyncio
-import webbrowser
+import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -214,7 +215,8 @@ class PerfLogsApp(App):
             self.notify("Load a log file first", severity="error")
             return
         path = write_report(self.daily, Path(self.query_one("#file", Input).value), self.query_one("#from", Input).value, self.query_one("#to", Input).value)
-        webbrowser.open(path.as_uri())
+        # The browser would inherit the terminal and print its own log lines over the TUI.
+        subprocess.Popen([sys.executable, "-m", "webbrowser", path.as_uri()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.notify(f"Report saved to {path}")
 
 

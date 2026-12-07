@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -160,16 +159,6 @@ def main() -> None:
     path = DATA_DIR / "reports" / f"{file.stem}.html"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(analysis.html(df, file.name))
-    print(f"Report saved to {path}", flush=True)
-    # The browser inherits our stdout/stderr and dumps its own log lines on the terminal.
-    saved = os.dup(1), os.dup(2)
-    with open(os.devnull, "w") as devnull:
-        os.dup2(devnull.fileno(), 1)
-        os.dup2(devnull.fileno(), 2)
-        try:
-            webbrowser.open(path.as_uri())
-        finally:
-            os.dup2(saved[0], 1)
-            os.dup2(saved[1], 2)
-            os.close(saved[0])
-            os.close(saved[1])
+    print(f"Report saved to {path}")
+    # The browser would inherit our terminal and print its own log lines on it.
+    subprocess.Popen([sys.executable, "-m", "webbrowser", path.as_uri()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
