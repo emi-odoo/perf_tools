@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "perf-logs"
+version = "0.1.0"
+description = "TUI to fetch Odoo request logs over SSH and rank the slowest/busiest URLs"
+requires-python = ">=3.10"
+dependencies = ["pandas", "textual", "textual-plotext"]
+
+[project.scripts]
+perf-logs = "perf_logs.app:main"
+
+[tool.setuptools]
+packages = ["perf_logs"]
+
+[tool.setuptools.package-data]
+perf_logs = ["report.html"]
