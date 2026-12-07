@@ -8,7 +8,7 @@ Find the routes that cost an Odoo instance the most server time. `perf-logs` pul
 pipx install -e ./cli_tools/perf_logs   # from the repository root
 ```
 
-Needs Python ≥ 3.10 and `ssh` on your machine. The remote host needs key-based SSH access (SSH runs in batch mode, so a password prompt fails instead of hanging; the host key of a build never seen before is accepted automatically, a changed one is refused) and `zcat` + `awk`, which odoo.sh and standard Linux servers have.
+Needs Python ≥ 3.11 and `ssh` on your machine. The remote host needs key-based SSH access (SSH runs in batch mode, so a password prompt fails instead of hanging; the host key of a build never seen before is accepted automatically, a changed one is refused) and `zcat` + `awk`, which odoo.sh and standard Linux servers have.
 
 ## Usage
 
@@ -32,13 +32,15 @@ Everything is kept under `~/.perf-logs/`: fetched logs at the top, HTML reports 
 
 Press **Fetch** (or Enter in any field). A live counter shows how many requests have been fetched. When the fetch finishes, the app opens the Analyze tab on the new file. A failed or empty fetch shows the SSH error and leaves no file behind.
 
+Below the form, **Already fetched** lists the logs in `~/.perf-logs/`, newest first: click one (or Enter) to analyze it without fetching again.
+
 ### 2. Analyze
 
 - **Log file**: path of a fetched log. Tab-complete suggests the files already in `~/.perf-logs/`. Press Enter to load it.
 - **Rank by**: Total time, Calls, SQL time, Other time (Python, rendering, network), SQL queries, Median / p75 / p90 per call.
-- **From / To**: `YYYY-MM-DD`. Leave either empty for no bound. The table updates once a date is complete.
+- **From / To**: `YYYY-MM-DD` or `YYYYMMDD` (rewritten as `YYYY-MM-DD`). Leave either empty for no bound. The table updates once a date is complete.
 
-The table lists every route; the top 5 (in bold) are charted per day for the chosen metric. RPC calls are shown as `model/method` (`/web/dataset/call_kw/` and `call_button/` are stripped).
+The table lists every route; the top 5 (in bold) are charted per day for the chosen metric. Press `c` to switch the chart to bars of their totals over the From / To range, and back. RPC calls are shown as `model/method` (`/web/dataset/call_kw/` and `call_button/` are stripped).
 
 Keys: `r` writes the HTML report, `q` quits.
 
@@ -48,9 +50,11 @@ Keys: `r` writes the HTML report, `q` quits.
 
 - change dates or use the *Last 7 / 30 days* presets (counted back from the last day in the log);
 - search routes (e.g. `account.move`), re-rank by clicking a column header, choose how many rows to show;
-- click a route to chart only its daily server time; click it again to go back.
+- compare the top 5 / 10 / 20 routes, or all of them, in a bar chart of the measure they are ranked by, over the selected dates;
+- follow the server time of these routes hour by hour, a line per route (past 8 routes, the first 7 keep a line and the others add up to *Other*); hover or use the arrow keys to read every route's value at an hour;
+- click a route (in the table or the top chart) to chart only its daily and hourly server time; click it again to go back.
 
-Printing it (Ctrl+P) hides the filters and keeps the summary tiles, chart and table.
+Printing it (Ctrl+P) hides the filters and keeps the summary tiles, charts, table and a section explaining how the figures are computed, so it can be sent to a customer as is.
 
 ## What is counted
 

@@ -13,16 +13,18 @@ RPC_PREFIX = re.compile(r"^/web/dataset/call_(kw|button)/")
 
 
 def load(path: Path) -> pd.DataFrame:
-    """Per (date, url) stats of a fetched request log, for urls called more than MIN_DAILY_CALLS times that day."""
+    """Per (date, url) stats of a fetched request log, for urls called more than MIN_DAILY_CALLS times that day.
+    hourly holds the url's server time in each hour of the day (0 to 23), by the time the request was logged."""
     df = pd.read_csv(
         path,
         sep=" ",
         header=None,
         names=["date", "time", "url", "query_count", "query_time", "remaining_time"],
-        usecols=["date", "url", "query_count", "query_time", "remaining_time"],
+        usecols=["date", "time", "url", "query_count", "query_time", "remaining_time"],
     )
     df["url"] = df["url"].str.split("?").str[0]
     df["total_time"] = df["query_time"] + df["remaining_time"]
+    hours = df.groupby(["date", "url", df["time"].str[:2].astype(int)])["total_time"].sum().unstack(fill_value=0).reindex(columns=range(24), fill_value=0)
     groups = df.groupby(["date", "url"])
     daily = groups.agg(
         count=("url", "size"),
@@ -30,7 +32,8 @@ def load(path: Path) -> pd.DataFrame:
         query_time=("query_time", "sum"),
         remaining_time=("remaining_time", "sum"),
         total_time=("total_time", "sum"),
-    ).join(groups["total_time"].quantile([0.5, 0.75, 0.9]).unstack().set_axis(PERCENTILES, axis=1)).reset_index()
+    ).join(groups["total_time"].quantile([0.5, 0.75, 0.9]).unstack().set_axis(PERCENTILES, axis=1)).join(
+        pd.Series(hours.round(2).values.tolist(), index=hours.index, name="hourly")).reset_index()
     return daily[daily["count"] > MIN_DAILY_CALLS]
 
 
@@ -65,7 +68,7 @@ def duration(seconds: float) -> str:
 
 def report(daily: pd.DataFrame, source: str, start: str | None, end: str | None) -> str:
     """Self-contained HTML report: the page aggregates the daily rows itself so it can be filtered."""
-    columns = ["date", "url", "count", "query_count", "query_time", "remaining_time", *PERCENTILES]
+    columns = ["date", "url", "count", "query_count", "query_time", "remaining_time", *PERCENTILES, "hourly"]
     data = {"source": source, "start": start, "end": end, "minCalls": MIN_DAILY_CALLS, "columns": columns, "rows": daily[columns].round(4).values.tolist()}
     # "</" would let a crafted URL in the logs close the <script> tag
     payload = json.dumps(data).replace("</", "<\\/")

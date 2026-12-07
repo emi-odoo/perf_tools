@@ -2,15 +2,18 @@ import argparse
 import asyncio
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
+from rich.bar import Bar
+from rich.console import Group
+from rich.table import Table
 from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal
 from textual.suggester import SuggestFromList
-from textual.widgets import Button, DataTable, Footer, Header, Input, Label, Select, Static, TabbedContent, TabPane
+from textual.widgets import Button, DataTable, Footer, Header, Input, Label, ListItem, ListView, Select, Static, TabbedContent, TabPane
 from textual_plotext import PlotextPlot
 
 from . import analysis
@@ -38,6 +41,11 @@ def fmt(metric: str, value: float) -> str:
 CHART_URLS = 5
 
 
+def lower(label: str) -> str:
+    """Lowercases a label's first word, but not an acronym: "Total time" → "total time", "SQL time" stays."""
+    return label[0].lower() + label[1:] if label[1:2].islower() else label
+
+
 class PerfLogsApp(App):
     TITLE = "perf-logs"
     CSS = """
@@ -51,9 +59,13 @@ class PerfLogsApp(App):
     #fetch-btn { margin: 1 2; }
     #fetch-status { padding: 0 2; }
     #info { padding: 0 2; color: $text-muted; }
-    DataTable, PlotextPlot { height: 1fr; }
+    #fetched-title { padding: 1 2 0 2; }
+    #fetched { height: 1fr; margin: 0 2; }
+    DataTable, PlotextPlot, #top { height: 1fr; }
+    #top { padding: 1 2; }
     """
-    BINDINGS = [("q", "quit", "Quit"), ("r", "report", "HTML report")]
+    BINDINGS = [("q", "quit", "Quit"), ("r", "report", "HTML report"), ("c", "toggle_chart", "Chart: per day / top routes")]
+    totals = False
 
     def __init__(self, file: Path | None = None):
         super().__init__()
@@ -74,6 +86,8 @@ class PerfLogsApp(App):
                     yield Input(placeholder=f"{DATA_DIR}/<host>_<today>.log", id="out")
                 yield Button("Fetch", id="fetch-btn", variant="primary")
                 yield Static(id="fetch-status")
+                yield Label("Already fetched (Enter or click to analyze)", id="fetched-title")
+                yield ListView(id="fetched")
             with TabPane("Analyze", id="analyze"):
                 with Horizontal(classes="form"):
                     yield Label("Log file")
@@ -87,16 +101,18 @@ class PerfLogsApp(App):
                     yield Select([(label, col) for col, label in METRICS.items()], value="total_time", allow_blank=False)
                 with Horizontal(classes="form"):
                     yield Label("From")
-                    yield Input(placeholder="YYYY-MM-DD", restrict=r"[0-9-]*", max_length=10, id="from")
+                    yield Input(placeholder="YYYY-MM-DD", restrict=r"[0-9-]*", max_length=10, id="from", classes="date")
                     yield Label("To", classes="inline")
-                    yield Input(placeholder="YYYY-MM-DD", restrict=r"[0-9-]*", max_length=10, id="to")
+                    yield Input(placeholder="YYYY-MM-DD", restrict=r"[0-9-]*", max_length=10, id="to", classes="date")
                     yield Button("HTML report", id="report")
                 yield Static(id="info")
                 yield DataTable(zebra_stripes=True, cursor_type="row")
                 yield PlotextPlot()
+                yield Static(id="top")
         yield Footer()
 
-    def on_mount(self) -> None:
+    async def on_mount(self) -> None:
+        await self.list_fetched()
         self.query_one(DataTable).add_columns("Route", "Calls", "Total time", "% of time", "SQL time", "Other time", "SQL queries", "Median / call", "p75 / call", "p90 / call")
         if self.file:
             self.load(self.file)
@@ -142,9 +158,29 @@ class PerfLogsApp(App):
             return
         part.replace(out)
         status.update(f"Saved {lines:,} requests to {out}" + (f"\n{errors}" if errors else ""))
-        self.query_one("#file", Input).value = str(out)
+        await self.list_fetched()
+        self.open_log(out)
+
+    async def list_fetched(self) -> None:
+        fetched = self.query_one("#fetched", ListView)
+        await fetched.clear()
+        logs = sorted(DATA_DIR.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        await fetched.extend(
+            ListItem(Label(f"{p.name}  ({datetime.fromtimestamp(p.stat().st_mtime):%Y-%m-%d %H:%M})"), name=str(p)) for p in logs
+        )
+        fetched.index = 0
+
+    @on(ListView.Selected, "#fetched")
+    def open_fetched(self, event: ListView.Selected) -> None:
+        self.open_log(Path(event.item.name))
+
+    def open_log(self, path: Path) -> None:
+        file = self.query_one("#file", Input)
+        file.value = str(path)
+        # otherwise the hidden Fetch tab's focus moves to its next widget, which switches back to that tab
+        file.focus()
         self.query_one(TabbedContent).active = "analyze"
-        self.load(out)
+        self.load(path)
 
     @on(Input.Submitted, "#file")
     def load_input(self, event: Input.Submitted) -> None:
@@ -169,12 +205,25 @@ class PerfLogsApp(App):
             self.daily = daily
             self.rank()
 
+    def date_range(self) -> tuple[str, str] | None:
+        """From / To as YYYY-MM-DD ("" for no bound), or None while one is not a full date yet. YYYYMMDD is accepted."""
+        try:
+            return tuple(str(date.fromisoformat(i.value)) if i.value else "" for i in self.query(".date").results(Input))
+        except ValueError:
+            return None
+
     @on(Select.Changed)
     @on(Input.Changed, "#from, #to")
     def rank(self) -> None:
-        start, end = self.query_one("#from", Input).value, self.query_one("#to", Input).value
-        if not hasattr(self, "daily") or any(len(d) not in (0, 10) for d in (start, end)):
+        dates = self.date_range()
+        if not hasattr(self, "daily") or dates is None:
             return
+        # shows 20261120 as 2026-11-20; setting the value fires Changed again, which ranks
+        for field, value in zip(self.query(".date").results(Input), dates):
+            if field.value != value:
+                field.value = value
+                return
+        start, end = dates
         metric = self.query_one(Select).value
         daily = analysis.between(self.daily, start, end)
         ranked = analysis.summary(daily).sort_values(metric, ascending=False)
@@ -199,7 +248,7 @@ class PerfLogsApp(App):
         plt = plot.plt
         plt.clear_data()
         plt.date_form("Y-m-d")
-        plt.title(f"Top {CHART_URLS} routes by {METRICS[metric].lower()}, per day")
+        plt.title(f"Top {CHART_URLS} routes by {lower(METRICS[metric])}, per day")
         for url in ranked.index[:CHART_URLS]:
             rows = daily[daily["url"] == url].sort_values("date")
             plt.plot(rows["date"].tolist(), rows[metric].tolist(), label=analysis.route(url))
@@ -208,13 +257,33 @@ class PerfLogsApp(App):
             ticks = [top * i / 4 for i in range(5)]
             plt.yticks(ticks, [fmt(metric, t) for t in ticks])
         plot.refresh()
+        # plotext's horizontal bars are uneven at terminal resolution; Rich's are exact to half a character
+        bars = Table.grid(padding=(0, 1), expand=True)
+        bars.add_column(no_wrap=True, overflow="ellipsis", max_width=60)
+        bars.add_column(ratio=1)
+        bars.add_column(justify="right")
+        top_routes = ranked[metric].head(CHART_URLS)
+        for i, (url, value) in enumerate(top_routes.items()):
+            if i:
+                bars.add_row()  # a grid ignores leading: blank rows space the bars
+            bars.add_row(analysis.route(url), Bar(top_routes.max() or 1, 0, value, color="#338ced"), fmt(metric, value))
+        title = Text(f"Top {CHART_URLS} routes by {lower(METRICS[metric])}, {daily['date'].min()} → {daily['date'].max()}\n", justify="center")
+        self.query_one("#top", Static).update(Group(title, bars))
+        plot.display, self.query_one("#top").display = not self.totals, self.totals
+
+    def action_toggle_chart(self) -> None:
+        self.totals = not self.totals
+        self.rank()
 
     @on(Button.Pressed, "#report")
     def action_report(self) -> None:
         if not hasattr(self, "daily"):
             self.notify("Load a log file first", severity="error")
             return
-        path = write_report(self.daily, Path(self.query_one("#file", Input).value), self.query_one("#from", Input).value, self.query_one("#to", Input).value)
+        if (dates := self.date_range()) is None:
+            self.notify("From / To: use YYYY-MM-DD or YYYYMMDD", severity="error")
+            return
+        path = write_report(self.daily, Path(self.query_one("#file", Input).value), *dates)
         # The browser would inherit the terminal and print its own log lines over the TUI.
         subprocess.Popen([sys.executable, "-m", "webbrowser", path.as_uri()], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.notify(f"Report saved to {path}")
@@ -231,9 +300,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Fetch Odoo request logs over SSH and analyze them.")
     parser.add_argument("file", nargs="?", type=Path, help="request log to open directly in the analyzer")
     parser.add_argument("--report", action="store_true", help="only write the HTML report of FILE and print its path")
-    parser.add_argument("--from", dest="start", type=date.fromisoformat, help="first day of the report (YYYY-MM-DD)")
+    parser.add_argument("--from", dest="start", type=date.fromisoformat, help="first day of the report (YYYY-MM-DD or YYYYMMDD)")
     parser.add_argument("-o", "--output", type=Path, help="where to write the report (default: %s/reports/<log>_<from>_<to>.html)" % DATA_DIR)
-    parser.add_argument("--to", dest="end", type=date.fromisoformat, help="last day of the report (YYYY-MM-DD)")
+    parser.add_argument("--to", dest="end", type=date.fromisoformat, help="last day of the report (YYYY-MM-DD or YYYYMMDD)")
     args = parser.parse_args()
     if not args.report:
         PerfLogsApp(args.file).run()

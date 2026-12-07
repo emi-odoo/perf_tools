@@ -10,6 +10,8 @@
     --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
     --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
     --series: #257de0; --wash: rgba(37,125,224,0.08);
+    /* categorical slots, in this order: it keeps neighbouring colours apart for colour-blind readers too */
+    --c1: #257de0; --c2: #f47230; --c3: #00b894; --c4: #f2a600; --c5: #ee7fac; --c6: #008a17; --c7: #6a4ce2; --c8: #ec4647;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -17,6 +19,7 @@
       --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
       --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
       --series: #338ced; --wash: rgba(51,140,237,0.12);
+      --c1: #338ced; --c2: #e76624; --c3: #00a888; --c4: #d28e05; --c5: #e24d8b; --c6: #0aac23; --c7: #9887ef; --c8: #eb6263;
     }
   }
   * { box-sizing: border-box; }
@@ -35,11 +38,11 @@
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; }
   .tile .label { color: var(--ink-2); font-size: 12px; }
   .tile .value { font-size: 26px; font-weight: 600; margin-top: 2px; }
-  #chart { display: block; width: 100%; height: 240px; }
-  #chart text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
-  #chart .bar { fill: var(--series); }
-  #chart .hit:hover + .bar, #chart .hit:focus + .bar { opacity: 0.75; }
-  #chart .hit { fill: transparent; outline: none; }
+  .chart { display: block; width: 100%; height: 240px; }
+  .chart text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chart .bar { fill: var(--series); }
+  .chart .hit:hover + .bar, .chart .hit:focus + .bar { opacity: 0.75; }
+  .chart .hit { fill: transparent; outline: none; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
   th, td { padding: 6px 8px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--grid); }
   th { color: var(--ink-2); font-weight: 500; font-size: 12px; cursor: pointer; user-select: none; }
@@ -53,18 +56,38 @@
   .share { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
   .share .track span { display: block; height: 6px; border-radius: 0 3px 3px 0; background: var(--series); }
   .share .track { width: 80px; display: flex; justify-content: flex-start; }
+  #top-chart { display: grid; grid-template-columns: minmax(0, max-content) 1fr auto; gap: 2px 12px; }
+  .hbar { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; padding: 3px 6px; border-radius: 6px; cursor: pointer; outline: none; }
+  .hbar:hover, .hbar:focus { background: var(--wash); }
+  .hbar[aria-selected="true"] { background: var(--wash); box-shadow: inset 3px 0 var(--series); }
+  .hbar .label { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+  .hbar .fill { display: block; height: 14px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--series); }
+  .hbar .value { color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+  .method ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; color: var(--ink-2); }
+  .method strong { color: var(--ink); font-weight: 600; }
   #tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.15); font-size: 12px; }
   #tip strong { display: block; font-size: 14px; }
   #tip span { color: var(--ink-2); }
+  #tip .row { display: flex; justify-content: space-between; gap: 16px; }
+  .chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .chart .cross { stroke: var(--axis); }
+  .chart:focus { outline: none; }
+  .chart:focus-visible { outline: 2px solid var(--series); outline-offset: 4px; border-radius: 4px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 8px; font-size: 12px; color: var(--ink-2); }
+  .legend span::before, #tip .row span::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 2px; background: var(--color); vertical-align: -1px; }
+  /* an empty bottom margin box replaces the browser's file:/// footer */
+  @page { @bottom-left { content: ""; } }
   @media print {
     body { background: #fff; padding: 0; }
-    .filters, .hint, #tip { display: none !important; }
+    .filters, .ui, #tip { display: none !important; }
+    .method li { break-inside: avoid; }
     .card { border-color: #ddd; }
     .tiles { grid-template-columns: repeat(4, 1fr); }
-    .tile, #chart { break-inside: avoid; }
+    .tile, .chart, .hbar { break-inside: avoid; }
     table { font-size: 10px; }
     th, td { padding: 4px; }
-    td:nth-child(2) { min-width: 40%; }
+    /* break-word, not anywhere: a route name can't shrink its column below its longest word */
+    td:nth-child(2) { overflow-wrap: break-word; }
     .share .track { display: none; }
     tbody tr { break-inside: avoid; }
   }
@@ -87,16 +110,38 @@
     <label>Route <input type="search" id="q" placeholder="e.g. account.move"></label>
     <label>Rank by <select id="rank"></select></label>
     <label>Show <select id="limit"><option>25</option><option>50</option><option>100</option><option value="0">All</option></select></label>
+    <label>Chart <select id="top"><option value="5">Top 5</option><option value="10" selected>Top 10</option><option value="20">Top 20</option><option value="0">All</option></select></label>
   </form>
   <section class="tiles" id="tiles"></section>
   <section class="card">
     <h2 id="chart-title"></h2>
-    <svg id="chart" role="img"></svg>
-    <p class="hint">Click a route in the table to see its own daily trend; click it again to go back.</p>
+    <svg id="chart" class="chart" role="img"></svg>
+    <p class="hint ui">Click a route in the table or the top chart to see its own daily trend; click it again to go back.</p>
+  </section>
+  <section class="card">
+    <h2 id="hours-title"></h2>
+    <div class="legend" id="legend"></div>
+    <svg id="hours" class="chart" role="img"></svg>
+  </section>
+  <section class="card">
+    <h2 id="top-title"></h2>
+    <div id="top-chart" role="list"></div>
   </section>
   <section class="card">
     <h2 id="table-title"></h2>
     <table><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table>
+  </section>
+  <section class="card method">
+    <h2>How these figures are computed</h2>
+    <ul>
+      <li><strong>Source.</strong> Odoo's request log. For each request, Odoo logs the number of SQL queries it ran, the time spent in them (<strong>SQL time</strong>), and the rest of the time spent processing it, such as Python code and rendering (<strong>other time</strong>). <strong>Server time</strong> is SQL time plus other time. It is measured by Odoo while it processes the request, so it doesn't include network transfer or the time the browser takes to display the page.</li>
+      <li><strong>Routes.</strong> URLs without their parameters (after <code>?</code>). Calls to a model method (<code>/web/dataset/call_kw/…</code>) are shown as <code>model/method</code>. On each day, only routes called more than <span class="min-calls"></span> times are counted: the tiles, shares and totals cover these routes only.</li>
+      <li><strong>Calls, total, SQL and other time, SQL queries</strong> are totals over the dates shown at the top of the page and, if a search is shown there, over the routes matching it.</li>
+      <li><strong>% of server time</strong> is a route's share of the server time of all counted routes over these dates, whatever the search.</li>
+      <li><strong>Median / p75 / p90 per call.</strong> For each day, the time under which 50 %, 75 % or 90 % of that day's calls to the route finished. Over several days, the median of these daily values is shown: it describes a typical day, not every call of the period.</li>
+      <li><strong>Server time per hour</strong>: for each route of the top routes chart, the server time of its requests in each hour, a request counting in the hour it was logged, i.e. when it finished. Past 8 routes, the first 7 keep their own line and the others are added up as <em>Other</em>.</li>
+      <li>Dates and hours are those of the server's log: UTC on Odoo.sh.</li>
+    </ul>
   </section>
 </main>
 <div id="tip" role="tooltip" hidden></div>
@@ -125,6 +170,17 @@ const fmt = (k, v) => (k === "count" || k === "query_count" ? fmtInt.format(v) :
 const route = (url) => url.replace(/^\/web\/dataset\/call_(kw|button)\//, "");
 const median = (a) => { a = [...a].sort((x, y) => x - y); const m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
 const shiftDate = (d, days) => { const t = new Date(d + "T00:00:00Z"); t.setUTCDate(t.getUTCDate() + days); return t.toISOString().slice(0, 10); };
+// a route row of the table or of the top chart: click or Enter selects it, again to go back
+const selectable = (row, url) => {
+  const toggle = () => { selected = selected === url ? null : url; render(); };
+  row.tabIndex = 0;
+  row.setAttribute("aria-selected", url === selected);
+  row.onclick = toggle;
+  row.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } };
+  return row;
+};
+// lowercases a label's first word, but not an acronym: "Longest run" → "longest run", "DB time" stays
+const lower = (label) => label.replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase());
 const el = (tag, text, attrs = {}) => { const e = document.createElement(tag); if (text != null) e.textContent = text; Object.assign(e, attrs); return e; };
 
 function aggregate(rows) {
@@ -147,7 +203,7 @@ function render() {
   const routes = aggregate(matching).sort((a, b) => b[key] - a[key]);
   if (selected && !routes.some((r) => r.url === selected)) selected = null;
 
-  $("sub").textContent = `${DATA.source} · ${from} → ${to}${q ? ` · routes matching “${q}”` : ""} · ranked by ${METRICS[key].toLowerCase()} · only routes called more than ${DATA.minCalls} times on a day are counted`;
+  $("sub").textContent = `${DATA.source} · ${from} → ${to}${q ? ` · routes matching “${q}”` : ""} · ranked by ${lower(METRICS[key])} · only routes called more than ${DATA.minCalls} times on a day are counted`;
 
   const total = routes.reduce((s, r) => s + r.total_time, 0), sql = routes.reduce((s, r) => s + r.query_time, 0);
   const calls = routes.reduce((s, r) => s + r.count, 0);
@@ -162,71 +218,138 @@ function render() {
   $("table-title").textContent = `${shown.length} of ${routes.length} routes`;
   $("head").replaceChildren(...COLUMNS.map((c) => {
     const th = el("th", METRICS[c] || (c === "share" ? "% of server time" : c));
-    if (METRICS[c]) { th.title = `Rank by ${METRICS[c].toLowerCase()}`; th.onclick = () => { $("rank").value = c; render(); }; }
+    if (METRICS[c]) { th.title = `Rank by ${lower(METRICS[c])}`; th.onclick = () => { $("rank").value = c; render(); }; }
     if (c === key) th.className = "sorted";
     return th;
   }));
   $("rows").replaceChildren(...shown.map((r, i) => {
-    const tr = el("tr", null, { tabIndex: 0 });
-    tr.setAttribute("aria-selected", r.url === selected);
+    const tr = selectable(el("tr"), r.url);
     const share = grandTotal ? r.total_time / grandTotal : 0;
     const shareCell = el("td"), bar = el("div", null, { className: "share" }), track = el("div", null, { className: "track" }), fill = el("span");
     fill.style.width = `${Math.max(share * 100, 1)}%`;
     track.append(fill); bar.append(el("span", `${(share * 100).toFixed(1)} %`), track); shareCell.append(bar);
     tr.append(el("td", i + 1), el("td", route(r.url), { title: r.url }), el("td", fmt("count", r.count)), el("td", fmt("total_time", r.total_time)), shareCell,
       ...["query_time", "remaining_time", "query_count", ...PERCENTILES].map((k) => el("td", fmt(k, r[k]))));
-    const toggle = () => { selected = selected === r.url ? null : r.url; render(); };
-    tr.onclick = toggle;
-    tr.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } };
     return tr;
+  }));
+
+  const n = +$("top").value, top = n ? routes.slice(0, n) : routes, topMax = Math.max(0, ...top.map((r) => r[key]));
+  $("top-title").textContent = `${n ? "Top" : "All"} ${top.length} routes by ${lower(METRICS[key])}`;
+  $("top-chart").replaceChildren(...top.map((r) => {
+    const row = selectable(el("div", null, { className: "hbar", role: "listitem" }), r.url), track = el("div"), fill = el("span", null, { className: "fill" });
+    fill.style.width = `${topMax ? (r[key] / topMax) * 100 : 0}%`;
+    track.append(fill);
+    row.append(el("span", route(r.url), { className: "label", title: r.url }), track, el("span", fmt(key, r[key]), { className: "value" }));
+    const show = (e) => tip(e, `${METRICS[key]}: ${fmt(key, r[key])}`, `${route(r.url)} · ${fmtInt.format(r.count)} calls · ${grandTotal ? ((r.total_time / grandTotal) * 100).toFixed(1) : 0} % of server time`);
+    row.onpointermove = show; row.onfocus = show; row.onpointerleave = hideTip; row.onblur = hideTip;
+    return row;
   }));
 
   const days = dates.filter((d) => d >= from && d <= to);
   const perDay = new Map(days.map((d) => [d, 0]));
   for (const r of matching) if (!selected || r.url === selected) perDay.set(r.date, perDay.get(r.date) + r.query_time + r.remaining_time);
   $("chart-title").textContent = selected ? `Daily server time of ${route(selected)}` : "Daily server time";
-  drawChart([...perDay]);
+  drawChart($("chart"), [...perDay].map(([d, v]) => [d.slice(5), d, v]), duration, durationStep);
+
+  // a line per route of the top chart, coloured by its rank; past 8 lines colours stop being told apart,
+  // so the 7 first keep a line and the others add up to "Other"
+  const urls = top.map((r) => r.url), named = urls.length > 8 ? urls.slice(0, 7) : urls, slots = days.length * 24;
+  const dayIndex = new Map(days.map((d, i) => [d, i])), rest = new Set(selected ? [] : urls.slice(named.length)), other = new Array(slots).fill(0);
+  const lines = new Map((selected ? [selected] : named).map((u) => [u, new Array(slots).fill(0)]));
+  for (const r of matching) {
+    const values = lines.get(r.url) ?? (rest.has(r.url) ? other : null);
+    if (values) r.hourly.forEach((t, h) => (values[dayIndex.get(r.date) * 24 + h] += t));
+  }
+  const series = [...lines].map(([u, values]) => ({ name: route(u), color: `var(--c${Math.max(named.indexOf(u), 0) + 1})`, values }));
+  if (rest.size) series.push({ name: `Other (${rest.size} routes)`, color: "var(--ink-2)", values: other });
+  $("hours-title").textContent = selected ? `Server time per hour of ${route(selected)}` : `Server time per hour of the ${n ? "top " : ""}${urls.length} routes by ${lower(METRICS[key])}`;
+  $("legend").replaceChildren(...(series.length > 1 ? series.map((s) => { const e = el("span", s.name); e.style.setProperty("--color", s.color); return e; }) : []));
+  const hours = Array.from({ length: slots }, (_, i) => [days[Math.floor(i / 24)], String(i % 24).padStart(2, "0")]);
+  drawLines($("hours"), hours.map(([d, h]) => `${d.slice(5)} ${h}h`), hours.map(([d, h]) => `${d} ${h}:00–${h}:59`), series, duration, durationStep);
 }
 
 // tick steps that read as round durations (seconds)
 const STEPS = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
-const niceStep = (max) => STEPS.find((s) => s >= max / 4) ?? 86400 * Math.ceil(max / 4 / 86400);
+const durationStep = (max) => STEPS.find((s) => s >= max / 4) ?? 86400 * Math.ceil(max / 4 / 86400);
 
-function drawChart(points) {
-  const svg = $("chart"), W = svg.clientWidth, H = svg.clientHeight, L = 64, B = 24, T = 8;
-  const ns = "http://www.w3.org/2000/svg", node = (tag, attrs, text) => { const n = document.createElementNS(ns, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; return n; };
+const svgNode = (tag, attrs, text) => { const n = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (text != null) n.textContent = text; return n; };
+
+// axes of a chart whose x has one slot per tick: y grid and labels, and an x label every ~90 px
+function frame(svg, ticks, max, format, niceStep) {
+  const W = svg.clientWidth, H = svg.clientHeight, L = 64, B = 24, T = 8;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.setAttribute("aria-label", $("chart-title").textContent);
-  const max = Math.max(...points.map((p) => p[1]), 0), step = niceStep(max), top = Math.ceil(max / step) * step || 1;
-  const y = (v) => H - B - ((H - B - T) * v) / top, band = (W - L) / Math.max(points.length, 1);
+  svg.setAttribute("aria-label", svg.parentElement.querySelector("h2").textContent);
+  const step = niceStep(max), top = Math.ceil(max / step) * step || 1;
+  const y = (v) => H - B - ((H - B - T) * v) / top, band = (W - L) / Math.max(ticks.length, 1);
   const kids = [];
   for (let v = 0; v <= top + 1e-9; v += step) {
-    kids.push(node("line", { x1: L, x2: W, y1: y(v), y2: y(v), stroke: v ? "var(--grid)" : "var(--axis)" }));
-    kids.push(node("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, v ? duration(v) : "0"));
+    kids.push(svgNode("line", { x1: L, x2: W, y1: y(v), y2: y(v), stroke: v ? "var(--grid)" : "var(--axis)" }));
+    kids.push(svgNode("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }, v ? format(v) : "0"));
   }
-  const every = Math.ceil(points.length / Math.max(Math.floor((W - L) / 90), 1));
-  points.forEach(([date, value], i) => {
-    const x = L + i * band, w = Math.min(band * 0.7, 28), bx = x + (band - w) / 2, by = y(value), h = H - B - by, r = Math.min(4, w / 2, h);
-    const hit = node("rect", { x, y: T, width: band, height: H - B - T, class: "hit", tabindex: 0 });
-    const show = (e) => tip(e, duration(value), date);
+  const every = Math.ceil(ticks.length / Math.max(Math.floor((W - L) / 90), 1));
+  ticks.forEach((t, i) => { if (i % every === 0) kids.push(svgNode("text", { x: L + (i + 0.5) * band, y: H - 6, "text-anchor": "middle" }, t)); });
+  return { kids, y, band, L, T, bottom: H - B };
+}
+
+// points: [axis label, tooltip label, value]
+function drawChart(svg, points, format, niceStep) {
+  const { kids, y, band, L, T, bottom } = frame(svg, points.map((p) => p[0]), Math.max(0, ...points.map((p) => p[2])), format, niceStep);
+  points.forEach(([, label, value], i) => {
+    const x = L + i * band, w = Math.min(band * 0.7, 28), bx = x + (band - w) / 2, by = y(value), h = bottom - by, r = Math.min(4, w / 2, h);
+    // hundreds of bars would be as many Tab stops: past 100, only the pointer shows their values
+    const hit = svgNode("rect", { x, y: T, width: band, height: bottom - T, class: "hit", ...(points.length <= 100 && { tabindex: 0 }) });
+    const show = (e) => tip(e, format(value), label);
     hit.addEventListener("pointermove", show); hit.addEventListener("focus", show);
     hit.addEventListener("pointerleave", hideTip); hit.addEventListener("blur", hideTip);
-    kids.push(hit, node("path", { class: "bar", d: h > 0 ? `M${bx},${H - B}V${by + r}Q${bx},${by} ${bx + r},${by}H${bx + w - r}Q${bx + w},${by} ${bx + w},${by + r}V${H - B}Z` : "" }));
-    if (i % every === 0) kids.push(node("text", { x: x + band / 2, y: H - 6, "text-anchor": "middle" }, date.slice(5)));
+    kids.push(hit, svgNode("path", { class: "bar", d: h > 0 ? `M${bx},${bottom}V${by + r}Q${bx},${by} ${bx + r},${by}H${bx + w - r}Q${bx + w},${by} ${bx + w},${by + r}V${bottom}Z` : "" }));
   });
   svg.replaceChildren(...kids);
 }
 
-function tip(e, value, label) {
+// series: [{ name, color, values }], one value per tick; hover or arrow keys show every series at that tick
+function drawLines(svg, ticks, labels, series, format, niceStep) {
+  const { kids, y, band, L, T, bottom } = frame(svg, ticks, Math.max(0, ...series.flatMap((s) => s.values)), format, niceStep);
+  const x = (i) => L + (i + 0.5) * band;
+  for (const s of series) kids.push(svgNode("path", { class: "line", stroke: s.color, d: s.values.map((v, i) => `${i ? "L" : "M"}${x(i)},${y(v)}`).join("") }));
+  const cross = svgNode("line", { class: "cross", y1: T, y2: bottom, visibility: "hidden" });
+  const hit = svgNode("rect", { x: L, y: T, width: band * ticks.length, height: bottom - T, class: "hit" });
+  kids.push(cross, hit);
+  svg.replaceChildren(...kids);
+  let at = ticks.length - 1;
+  const show = (i, e = { target: cross }) => {
+    at = i;
+    cross.setAttribute("x1", x(i)); cross.setAttribute("x2", x(i)); cross.setAttribute("visibility", "visible");
+    tip(e, labels[i], "", series.map((s) => [s.name, s.color, s.values[i]]).sort((a, b) => b[2] - a[2]).map(([name, color, v]) => [name, color, format(v)]));
+  };
+  const hide = () => { cross.setAttribute("visibility", "hidden"); hideTip(); };
+  hit.onpointermove = (e) => show(Math.min(ticks.length - 1, Math.max(0, Math.floor((e.clientX - svg.getBoundingClientRect().left - L) / band))), e);
+  hit.onpointerleave = hide;
+  svg.tabIndex = 0;
+  svg.onfocus = () => show(at);
+  svg.onblur = hide;
+  svg.onkeydown = (e) => {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (step) { e.preventDefault(); show(Math.min(ticks.length - 1, Math.max(0, at + step))); }
+  };
+}
+
+// rows: [name, color, value] listed under the label
+function tip(e, value, label, rows = []) {
   const t = $("tip"), box = e.target.getBoundingClientRect();
-  t.replaceChildren(el("strong", value), el("span", label));
+  t.replaceChildren(el("strong", value), el("span", label), ...rows.map(([name, color, v]) => {
+    const row = el("div", null, { className: "row" }), swatch = el("span", name);
+    swatch.style.setProperty("--color", color);
+    row.append(swatch, el("b", v));
+    return row;
+  }));
   t.hidden = false;
   const x = e.clientX ?? box.left + box.width / 2, yPos = e.clientY ?? box.top;
   t.style.left = `${Math.min(x + 12, innerWidth - t.offsetWidth - 8)}px`;
-  t.style.top = `${yPos - t.offsetHeight - 12}px`;
+  t.style.top = `${Math.max(8, yPos - t.offsetHeight - 12)}px`;
 }
 const hideTip = () => { $("tip").hidden = true; };
 
+for (const e of document.querySelectorAll(".min-calls")) e.textContent = DATA.minCalls;
 $("rank").append(...Object.entries(METRICS).map(([k, label]) => el("option", label, { value: k })));
 for (const id of ["from", "to"]) Object.assign($(id), { min: dates[0], max: dates.at(-1) });
 $("from").value = DATA.start || dates[0];
