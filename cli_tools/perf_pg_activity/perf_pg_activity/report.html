@@ -57,6 +57,7 @@
   .share .track { width: 80px; display: flex; }
   .share .track span { display: block; height: 6px; border-radius: 0 3px 3px 0; background: var(--series); }
   pre { margin: 8px 0 0; padding: 12px; background: var(--code); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; max-height: 320px; overflow: auto; }
+  #examples .detail-head { margin-top: 12px; }
   .detail-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   #top-chart { display: grid; grid-template-columns: minmax(0, max-content) 1fr auto; gap: 2px 12px; }
   .hbar { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; padding: 3px 6px; border-radius: 6px; cursor: pointer; outline: none; }
@@ -116,9 +117,9 @@
     <p class="hint ui">Click a statement in the table or the top chart to see when it ran and the real query of its longest run; click it again to go back.</p>
   </section>
   <section class="card" id="detail" hidden>
-    <div class="detail-head"><h2 id="detail-title"></h2><button type="button" id="copy">Copy EXPLAIN</button></div>
-    <p class="hint" id="example-hint">Real query of the longest run seen, values included. Run it with <code>EXPLAIN (ANALYZE, BUFFERS)</code> on a copy of the database.</p>
-    <pre id="example"></pre>
+    <h2 id="detail-title"></h2>
+    <p class="hint" id="example-hint">Real queries of the longest runs seen (up to 5, each with different values). Run one with <code>EXPLAIN (ANALYZE, BUFFERS)</code> on a copy of the database.</p>
+    <div id="examples"></div>
   </section>
   <section class="card graph">
     <h2 id="top-title"></h2>
@@ -285,7 +286,12 @@ function render() {
   $("detail").hidden = selected === null;
   if (selected !== null) {
     $("detail-title").textContent = short(DATA.statements[selected]);
-    $("example").textContent = DATA.anonymized ? DATA.statements[selected] : DATA.examples[selected];
+    $("examples").replaceChildren(...(DATA.anonymized ? [el("pre", DATA.statements[selected])] : DATA.examples[selected].flatMap(([query, secs]) => {
+      const copy = el("button", "Copy EXPLAIN", { type: "button", onclick: () => navigator.clipboard.writeText(`EXPLAIN (ANALYZE, BUFFERS) ${query};`) });
+      const head = el("div", null, { className: "detail-head" });
+      head.append(el("span", `Run of ${duration(secs)}`, { className: "hint" }), copy);
+      return [head, el("pre", query)];
+    })));
   }
 
   const waits = new Map();
@@ -369,10 +375,8 @@ $("rank").append(...Object.entries(METRICS).map(([k, label]) => el("option", lab
 for (const id of ["from", "to"]) Object.assign($(id), { min: localInput(first), max: localInput(last) });
 $("all").onclick = () => { $("from").value = localInput(first); $("to").value = localInput(last); render(); };
 if (DATA.anonymized) {
-  $("copy").hidden = true;
   $("example-hint").textContent = "Anonymized report: values are shown as ?, the real queries are left out.";
 }
-$("copy").onclick = () => navigator.clipboard.writeText(`EXPLAIN (ANALYZE, BUFFERS) ${DATA.examples[selected]};`);
 $("filters").addEventListener("input", render);
 addEventListener("resize", render);
 addEventListener("beforeprint", render);

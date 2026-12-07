@@ -47,7 +47,7 @@ perf-pg-activity stats 12345678@my-project.odoo.com   # exact calls / times from
 
 ### Sharing a report
 
-Statements are grouped with their values masked (`WHERE id = ?`, `IN (?)`), but clicking one in the HTML report shows the real query of its longest run, values included, so it can be EXPLAINed. Those values can be customer data. `--anonymize` (or *Anonymized* in the TUI) leaves the real queries out of the report: clicking a statement shows its masked text instead. The anonymized report is a separate file, so the full one stays available for your own EXPLAINs.
+Statements are grouped with their values masked (`WHERE id = ?`, `IN (?)`), but clicking one in the HTML report shows the real queries of its 5 longest runs, values included, so it can be EXPLAINed. Those values can be customer data. `--anonymize` (or *Anonymized* in the TUI) leaves the real queries out of the report: clicking a statement shows its masked text instead. The anonymized report is a separate file, so the full one stays available for your own EXPLAINs.
 
 ### TUI
 
@@ -115,7 +115,7 @@ This is a single offline file in the style of the perf-logs report. It embeds ev
 - **Timeline** of active sessions, to spot spikes such as a cron starting.
 - **Statements table**: rank it by DB time, longest run, runs seen or lock waits by clicking a column header.
 - **Top statements chart**: the top 5 / 10 / 20 statements as bars of the measure the table is ranked by, over the selected time range. Click a bar to select its statement.
-- **Statement detail**: click a statement to see the **real query of its longest run** with its values. The tiles, chart, wait events, lock waits and idle in transaction sessions then cover that statement alone; the statements table stays whole. *Copy EXPLAIN* puts `EXPLAIN (ANALYZE, BUFFERS) <query>;` on the clipboard, ready to run on a copy of the database.
+- **Statement detail**: click a statement to see the **real queries of its 5 longest runs** (distinct texts) with their values. The tiles, chart, wait events, lock waits and idle in transaction sessions then cover that statement alone; the statements table stays whole. Each has a *Copy EXPLAIN* button that puts `EXPLAIN (ANALYZE, BUFFERS) <query>;` on the clipboard, ready to run on a copy of the database.
 - **Wait events**, **idle in transaction** sessions and **lock waits by blocking session**, as in the text report.
 
 Printing it (Ctrl+P) hides the filters and keeps a section explaining how the figures are computed, so it can be sent to a customer as is.

@@ -122,15 +122,17 @@ def html(df: pd.DataFrame, source: str, anonymize: bool = False) -> str:
     wait, waits = pd.factorize((busy["wait_event_type"] + ": " + busy["wait_event"]).fillna("CPU"))
     state, states = pd.factorize(busy["state"].fillna("?"))
     active = busy[busy["state"] == "active"]
-    # the real query of each statement's longest active run, values included, so it can be EXPLAINed as is
-    examples = active.loc[active.groupby("statement")["query_seconds"].idxmax()].set_index("statement")["query"].reindex(statements)
+    # real queries of each statement's longest active runs, values included, so they can be EXPLAINed as is;
+    # a run is sampled many times with the same text, hence the dedup on it
+    top = active.sort_values("query_seconds", ascending=False).drop_duplicates("query").groupby("statement").head(5)
+    examples = top.groupby("statement")[["query", "query_seconds"]].apply(lambda g: g.values.tolist())
     samples = df["ts"].drop_duplicates().sort_values()
     data = {
         "source": source,
         "spacing": samples.diff().median().total_seconds() if len(samples) > 1 else 0,
         "samples": ms(samples),
         "statements": statements.tolist(),
-        "examples": [] if anonymize else nulls(examples),
+        "examples": [] if anonymize else [examples.get(s, []) for s in statements],
         "anonymized": anonymize,
         "waits": waits.tolist(),
         "states": states.tolist(),
