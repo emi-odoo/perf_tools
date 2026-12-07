@@ -65,11 +65,14 @@
   .hbar .label { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px ui-monospace, monospace; }
   .hbar .fill { display: block; height: 14px; min-width: 2px; border-radius: 0 4px 4px 0; background: var(--series); }
   .hbar .value { color: var(--ink-2); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+  .method ul + h2 { margin-top: 20px; }
   .method ul { margin: 0; padding-left: 20px; display: grid; gap: 6px; color: var(--ink-2); }
   .method strong { color: var(--ink); font-weight: 600; }
   #tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; box-shadow: 0 4px 12px rgba(0,0,0,0.15); font-size: 12px; }
   #tip strong { display: block; font-size: 14px; }
   #tip span { color: var(--ink-2); }
+  /* replaces the file:/// path the browser prints in the footer; its date, title and page numbers stay */
+  @page { @bottom-left { content: ""; } }
   @media print {
     /* browsers drop background colours when printing unless told otherwise: legend swatches and bars are backgrounds */
     body { background: #fff; padding: 0; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
@@ -82,6 +85,8 @@
     td.text { overflow-wrap: break-word; }
     .card { border-color: #ddd; }
     .tiles { grid-template-columns: repeat(4, 1fr); }
+    /* a sheet is too narrow for two tables of SQL side by side, and the browser may lay it out wider than 900px */
+    .columns { grid-template-columns: 1fr; }
     .tile, #chart, tbody tr, .hbar { break-inside: avoid; }
     table { font-size: 10px; }
     th, td { padding: 4px; }
@@ -142,9 +147,18 @@
     <p class="hint">The blocking statement is the one the blocking session was running, or its last one if it was idle in transaction: the lock may have been taken earlier in its transaction.</p>
   </section>
   <section class="card method">
+    <h2>How the sampling works</h2>
+    <ul>
+      <li><strong>One query, repeated.</strong> A small shell loop ran next to the database (on the server over SSH, or locally) and sent the same query on PostgreSQL's <code>pg_stat_activity</code> view to a single <code>psql</code> connection at a fixed interval, appending each answer to a CSV file. It ran in the background, independently of the connection that started it. One connection serves the whole session: opening one per snapshot would cost more than the snapshots themselves.</li>
+      <li><strong>What a snapshot holds.</strong> Every session of this database that was not idle at that instant (running a statement, or idle in a transaction): its process id, state, wait event, when its statement started, how long its statement, transaction and current state had lasted, and the statement text. Idle sessions, other databases and the sampler's own connection are left out. A snapshot in which no session was busy still writes a row, so quiet moments count in the averages and the number of snapshots is exact.</li>
+      <li><strong>Locks.</strong> For each session waiting on a lock, and only those, the snapshot also asks PostgreSQL which sessions it waits for (<code>pg_blocking_pids</code>). This check is too slow to run for every session.</li>
+      <li><strong>Interval.</strong> The figures use <span class="spacing"></span>: the median measured gap between two snapshots, not the interval asked for, which each snapshot lengthens by a few milliseconds. Durations are read with the clock at the moment each row is read, so they are exact even for a statement that started during the snapshot.</li>
+      <li><strong>What it can miss.</strong> A statement that starts and ends between two snapshots is not seen. Across many snapshots, short and frequent statements are still caught in proportion to the time they take (see DB time below), but a single short run, or a lock wait shorter than the interval, can go unseen. A shorter interval (<code>perf-pg-activity start -i</code>) catches more, at the cost of a bigger file and more load on the server.</li>
+      <li><strong>Cost.</strong> A snapshot reads the list of sessions PostgreSQL keeps in memory, not your tables: about a tenth of a millisecond with a few connections, more with many connections or many sessions waiting on locks.</li>
+    </ul>
     <h2>How these figures are computed</h2>
     <ul>
-      <li><strong>Sampling.</strong> Every <span class="spacing"></span> during the whole session, a snapshot of PostgreSQL's <code>pg_stat_activity</code> view recorded every session of the database that was not idle: its state, what it was waiting on, which sessions blocked it, how long its statement and transaction had been running, and the statement text. The session taking the snapshots is left out. The figures cover the time range shown at the top of the page and, if a search is shown there, only the statements matching it. If a statement is selected (also shown at the top), all the figures except the statements table cover that statement alone; its lock waits include both the waits it suffered and the ones it caused.</li>
+      <li><strong>Scope.</strong> The figures cover the time range shown at the top of the page and, if a search is shown there, only the statements matching it. If a statement is selected (also shown at the top), all the figures except the statements table cover that statement alone; its lock waits include both the waits it suffered and the ones it caused.</li>
       <li><strong>Statements.</strong> Queries that differ only by their values count as one statement: numbers and strings are shown as <code>?</code>, lists as <code>(?)</code>. PostgreSQL keeps only the first 1,024 characters of a query, so a very long query can appear as several statements.</li>
       <li><strong>DB time</strong> is the number of snapshots in which a statement was running, multiplied by the interval between snapshots. It is an estimate rather than a measurement of each run: short, frequent queries are caught in proportion to the time they take, so it is accurate over a session, and less precise for statements seen only a few times.</li>
       <li><strong>Longest run</strong> is the longest time a run of the statement had been going when a snapshot caught it. It is exact to within one interval for any run longer than the interval.</li>
