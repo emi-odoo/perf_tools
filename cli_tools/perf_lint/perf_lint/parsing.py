@@ -23,6 +23,8 @@ def parse_field(name: str, call: ast.Call) -> FieldDecl | None:
         if call.args:
             comodel = const_str(call.args[0])
         comodel = comodel or const_str(kwargs.get("comodel_name"))
+        if ftype == "One2many" and len(call.args) > 1:
+            kwargs.setdefault("inverse_name", call.args[1])
     return FieldDecl(name, ftype, call, kwargs, comodel)
 
 
@@ -55,13 +57,18 @@ def parse_method(node: ast.FunctionDef | ast.AsyncFunctionDef) -> MethodInfo:
                 info.depends.extend(args)
             elif dec.func.attr == "constrains":
                 info.constrains.extend(args)
+            elif dec.func.attr == "ondelete":
+                info.is_ondelete = True
     return info
 
 
-def parse_class(node: ast.ClassDef) -> ModelClass | None:
-    is_model = any(is_model_base(b) for b in node.bases)
+def parse_class(node: ast.ClassDef) -> ModelClass:
+    bases = {ast.unparse(b).rpartition(".")[2]
+             for b in node.bases if is_model_base(b)}
     name: str | None = None
     inherit: str | None = None
+    inherits: list[str] = []
+    delegates: dict[str, str] = {}
     order: str | None = None
     order_node: ast.stmt | None = None
     fields: dict[str, FieldDecl] = {}
@@ -81,10 +88,24 @@ def parse_class(node: ast.ClassDef) -> ModelClass | None:
                 if inherit is None and isinstance(stmt.value, ast.List) \
                         and stmt.value.elts:
                     inherit = const_str(stmt.value.elts[0])
+                elts = (stmt.value.elts if isinstance(
+                    stmt.value, (ast.List, ast.Tuple)) else [stmt.value])
+                inherits = [s for s in map(const_str, elts) if s]
+            elif tname == "_inherits" and isinstance(stmt.value, ast.Dict):
+                delegates = {
+                    parent: fname for parent, fname in zip(
+                        map(const_str, stmt.value.keys),
+                        map(const_str, stmt.value.values)) if parent and fname}
             elif isinstance(stmt.value, ast.Call):
                 f = parse_field(tname, stmt.value)
                 if f:
                     fields[tname] = f
+        elif isinstance(stmt, ast.AnnAssign) \
+                and isinstance(stmt.target, ast.Name) \
+                and isinstance(stmt.value, ast.Call):
+            f = parse_field(stmt.target.id, stmt.value)
+            if f:
+                fields[f.name] = f
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             m = parse_method(stmt)
             methods[m.name] = m
@@ -92,15 +113,16 @@ def parse_class(node: ast.ClassDef) -> ModelClass | None:
     for stmt in node.body:
         if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
             unique |= parse_unique_cols(stmt.value, fields)
-    if not (is_model or name or inherit):
-        return None
+    is_model = bool(bases or name or inherit)
     compute_names = {f.kw("compute") for f in fields.values()
                      if isinstance(f.kw("compute"), str)}
     for m in methods.values():
         m.is_compute = (m.name.startswith("_compute_")
                         or m.name in compute_names or bool(m.depends))
     return ModelClass(node, node.name, name or inherit, fields, methods,
-                      unique, order, order_node)
+                      unique, order, order_node, inherits, delegates,
+                      "AbstractModel" in bases, "TransientModel" in bases,
+                      is_model)
 
 
 def analyze_file(path: str) -> ModuleCtx | None:
@@ -118,6 +140,7 @@ def analyze_file(path: str) -> ModuleCtx | None:
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
             klass = parse_class(node)
-            if klass:
-                mod.models.append(klass)
+            (mod.models if klass.is_model else mod.other_classes).append(klass)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            mod.functions.append(MethodInfo(node, node.name))
     return mod

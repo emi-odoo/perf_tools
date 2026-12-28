@@ -17,11 +17,13 @@ class StorageChecker(Checker):
         "SD401": ("binary-in-table", "warning",
                   "fields.Binary(attachment=False) bloats the table"),
         "SD402": ("stored-compute-x2many-depends", "error",
-                  "stored compute depends through a x2many — recompute "
+                  "stored compute depends on its own siblings — recompute "
                   "grenade"),
         "SD403": ("stored-related-x2many", "error",
-                  "stored related= path traverses a x2many — recompute "
-                  "grenade"),
+                  "stored related= path goes through its own siblings — "
+                  "recompute grenade"),
+        "SD404": ("stored-many2many-depends", "info",
+                  "stored field depends through a Many2many"),
     }
     explain = {
         "SD401": "attachment=False stores binaries in the table/TOAST: "
@@ -29,18 +31,24 @@ class StorageChecker(Checker):
                  "default attachment=True uses the filestore. Flipping it "
                  "back needs a data migration or existing values silently "
                  "vanish.",
-        "SD402": "store=True + @api.depends through a One2many/Many2many "
-                 "means one change on ANY related record marks the whole "
-                 "family for recompute: creating 1 ticket for a partner "
-                 "with 1093 tickets rewrites 1094 rows. In a create loop "
-                 "that is O(N²) row rewrites. Don't store it, or "
-                 "aggregate on the other model.",
+        "SD402": "store=True + @api.depends through a Many2one and then a "
+                 "x2many back to the same model (ticket: "
+                 "partner_id.ticket_ids) means one change on ANY "
+                 "record marks its whole family for recompute: creating 1 "
+                 "ticket for a partner with 1093 tickets rewrites 1094 "
+                 "rows. In a create loop that is O(N²) row rewrites. Don't "
+                 "store it, or aggregate on the other model. A plain "
+                 "One2many path (line_ids.amount) is fine: one line "
+                 "recomputes one parent.",
         "SD403": "related='...' with store=True is a compute the framework "
-                 "writes for you — same recompute semantics as SD402. When "
-                 "the related path crosses a One2many/Many2many, one write "
-                 "on any related record re-derives and rewrites the field "
-                 "on every sibling. Drop store=True (related fields "
-                 "default to unstored) or aggregate on the other model.",
+                 "writes for you — same recompute semantics as SD402. Drop "
+                 "store=True (related fields default to unstored) or "
+                 "aggregate on the other model.",
+        "SD404": "One change on the far side of a Many2many recomputes every "
+                 "record linked to it. Harmless with a few links, a "
+                 "recompute grenade when one record is linked to "
+                 "thousands (a tag on every ticket). Info-level because "
+                 "only the data can tell.",
     }
 
     def check_module(self, mod: ModuleCtx, project: Project,
@@ -60,59 +68,69 @@ class StorageChecker(Checker):
 
     def check_project(self, project: Project,
                       cfg: Config) -> Iterator[Finding]:
-        if not (cfg.enabled("SD402") or cfg.enabled("SD403")):
-            return
         for mod in project.modules:
             if mod.is_context:
                 continue
             for klass in mod.models:
-                yield from self._check_class(mod, klass, project, cfg)
+                yield from self._check_class(mod, klass, project)
 
     def _check_class(self, mod: ModuleCtx, klass: ModelClass,
-                     project: Project, cfg: Config) -> Iterator[Finding]:
+                     project: Project) -> Iterator[Finding]:
         for f in klass.fields.values():
             if f.kw("store", False) is not True:
                 continue
-            related = f.kw("related")
-            if isinstance(related, str) and cfg.enabled("SD403"):
-                hit = self._x2many_segment(project, klass.model, related)
-                if hit:
-                    yield self.finding(
-                        "SD403", mod, f.node,
-                        f"stored related '{f.name}' follows '{related}' — "
-                        f"'{hit}' is a x2many, so one change on any related "
-                        f"record rewrites the field on every sibling; drop "
-                        f"store=True or aggregate on the other model")
+            related, compute = f.kw("related"), f.kw("compute")
+            if isinstance(related, str):
+                code, kind, paths = "SD403", "related", [related]
+            elif isinstance(compute, str) and compute in klass.methods:
+                code, kind = "SD402", "compute"
+                paths = klass.methods[compute].depends
+            else:
                 continue
-            compute = f.kw("compute")
-            if not isinstance(compute, str) or not cfg.enabled("SD402"):
+            hits = [(*hit, path) for path in paths
+                    if (hit := self._fan_out(project, klass.model, path))]
+            if not hits:
                 continue
-            method = klass.methods.get(compute)
-            for path in (method.depends if method else []):
-                hit = self._x2many_segment(project, klass.model, path)
-                if hit:
-                    yield self.finding(
-                        "SD402", mod, f.node,
-                        f"stored compute '{f.name}' depends on '{path}' — "
-                        f"'{hit}' is a x2many, so one change on any related "
-                        f"record marks every sibling for recompute (write "
-                        f"amplification, O(N²) under record-by-record "
-                        f"imports); don't store it or move the "
-                        f"aggregate to the other model")
-                    break
+            siblings, seg, path = max(hits, key=lambda hit: hit[0])
+            if siblings:
+                yield self.finding(
+                    code, mod, f.node,
+                    f"stored {kind} '{f.name}' depends on '{path}' — "
+                    f"'{seg}' leads back to the siblings, so one change on "
+                    f"any of them marks them all for recompute (write "
+                    f"amplification, O(N²) under record-by-record "
+                    f"imports); don't store it or move the "
+                    f"aggregate to the other model")
+            else:
+                yield self.finding(
+                    "SD404", mod, f.node,
+                    f"stored {kind} '{f.name}' depends on '{path}' — one "
+                    f"change behind Many2many '{seg}' recomputes every "
+                    f"record linked to it")
 
     @staticmethod
-    def _x2many_segment(project: Project, model: str | None,
-                        path: str) -> str | None:
+    def _fan_out(project: Project, model: str | None,
+                 path: str) -> tuple[bool, str] | None:
+        """(reaches siblings, segment) when one change recomputes many rows.
+
+        Recompute walks the path backwards: a One2many leads to one parent,
+        a Many2one to all its children."""
         cur = model
+        many2one = False
+        many2many: str | None = None
         for seg in path.split("."):
             fdecl = project.field(cur, seg)
             if fdecl:
-                if fdecl.ftype in X2MANY:
-                    return seg
-                cur = fdecl.comodel if fdecl.ftype == "Many2one" else None
-            else:
-                if seg.endswith("_ids"):  # unresolvable: name heuristic
-                    return seg
+                ftype, cur = fdecl.ftype, fdecl.comodel
+                siblings = cur == model
+            else:  # unresolvable: name heuristic
+                ftype = ("One2many" if seg.endswith("_ids") else
+                         "Many2one" if seg.endswith("_id") else "")
+                siblings = cur not in project.registry
                 cur = None
-        return None
+            if many2one and ftype in X2MANY and siblings:
+                return True, seg
+            many2one = many2one or ftype == "Many2one"
+            if ftype == "Many2many":
+                many2many = many2many or seg
+        return (False, many2many) if many2many else None

@@ -49,7 +49,7 @@ perf-lint . --plugin my_checks.py     # load external checkers
 ```
 
 **Lint whole directories, not single files.** The cross-file checks
-(SD302, SD304, SD305, SD402, SD403) need to see every model definition to
+(SD302, SD304, SD305, SD402, SD403, SD404, SD601, SD602) need to see every model definition to
 resolve comodels, indexes and unique constraints; linting one file at a
 time blinds them.
 
@@ -74,6 +74,8 @@ custom/OCA folder — but only its *direct* children count (the flat
 layout Odoo expects), so a same-named addon buried in an unrelated
 project under that parent can't shadow the real trees, while a true
 sibling (e.g. your local fork of an OCA module) deliberately does.
+Dependencies are
+loaded first, so an addon extending a field wins over the one declaring it.
 `base` is always
 included when present (every module implicitly depends on it), a
 dependency missing from the context tree gets one stderr warning, and a
@@ -103,11 +105,95 @@ Manifests are read with `ast.literal_eval` — never executed.
 always skipped. Unparseable files and nonexistent paths are reported to
 stderr, never silently ignored.
 
+### Scoring methods
+
+```bash
+perf-lint score my_addon/                       # the 20 most expensive methods
+perf-lint score my_addon/ --top 0 --format json # all of them
+perf-lint score my_addon/ --addons-path ~/odoo/addons,~/enterprise
+                                                # follow calls into core too
+```
+
+A finding is local; the score follows the calls. Each method gets the cost
+of its own code plus that of every method it calls, **multiplied by 10 for
+each loop crossed on the way** (up to ×1000). A clean helper running one
+`search()` and a clean loop calling it have no finding, but score 10:
+
+```
+  SCORE    OWN  METHOD
+     10      0  my.order.confirm  models/order.py:12
+            10  my.order._helper > search() in 1 loop(s)  models/order.py:20
+```
+
+`OWN` is the method alone; the lines below it are its three biggest costs
+and the calls that lead there. A query, write or flush costs 1; any other
+finding adds 1 (info), 3 (warning) or 10 (error).
+
+- All overrides of a method are merged, since they all run.
+- Each method counts once, by its shortest call chain, up to 5 calls away.
+- Loops accepted with `# noqa`, `--ignore` or a chunked `create([...])` do
+  not multiply, and `@ormcache` methods are not followed.
+- `--select`, `--ignore`, `--exclude` and `--plugin` work as for linting.
+  The exit code is always 0.
+
+It is a ranking, not a query count: branches are ignored, and computes or
+constraints triggered by the ORM are not followed (see below for those). A
+folder named `score` must be linted as `./score`.
+
+### Explaining one entry point
+
+```bash
+perf-lint score sale.order.write                 # which field is expensive to write?
+perf-lint score sale.order.write --fields state
+perf-lint score sale.order.web_search_read --fields name,partner_id
+perf-lint score sale.order.action_confirm        # any method
+perf-lint score sale.order.write sale_stock      # with this addon instead
+```
+
+**Which addons count:** those in the current folder and its subfolders, plus
+everything they depend on, plus the `auto_install` addons Odoo would install
+with them (listed on stderr). Inside an addon, that addon. Naming addons (or
+giving their path) replaces the current folder. Any other addon is left out,
+even if it extends the model. Country-specific `auto_install` addons are only
+included when a loaded addon is for the same country, since the countries of
+your companies are in the database.
+
+**Where dependencies are found:** `--addons-path`, else the `addons_path` of
+the nearest `odoo.conf`, `.odoorc` or `odools.toml` in the current folder or
+above. A `~/.odoorc` therefore covers every project in your home folder.
+`perf-lint score` without a method looks there too; plain linting still needs
+`--addons-path`.
+
+With a `model.method` first, the score also follows what the ORM runs without
+a visible call, grouped by reason:
+
+| Group | What runs |
+|-------|-----------|
+| own code | overrides and everything they call, plus the query of the ORM |
+| computes read | computes of the unstored fields read |
+| recompute | stored fields depending on what is written, transitively |
+| record lookup | searches to find the records to recompute, when no One2many leads back to them; an unindexed Many2one costs 3 more |
+| constraints, inverse, defaults, ondelete checks | the matching methods |
+
+- **`--fields` matters.** Without it a read counts every unstored compute (an
+  upper bound), and `write` / `web_save` show a table of cost per field.
+- Supported: `read`, `web_read`, `search_read`, `web_search_read`, `write`,
+  `create`, `web_save` (of an existing record), `web_save_multi`, `unlink`.
+  For any other method, the fields it reads and writes are followed, and
+  their cost is counted under "own code".
+- Reading a computed field in a loop counts once, since the ORM computes the
+  whole batch, except for `recursive=True` fields.
+- `write(vals)` with unknown keys and unresolved `@api.depends` paths are
+  listed at the end: a low score with many of them proves little.
+- Not covered: `onchange`, `web_read_group`, access rules, Studio fields.
+
+An unknown model, method or field exits with code 2.
+
 ### Exit codes
 
 `0` — no finding at or above the `--fail-on` threshold.
 `1` — at least one finding at or above the threshold (default: warning).
-`2` — `--explain` was given an unknown code.
+`2` — `--explain` was given an unknown code, or `score` an unknown target.
 
 This makes it drop straight into CI:
 
@@ -140,18 +226,22 @@ To skip an entire file, put this in its first five lines:
 # perf-lint: skip-file
 ```
 
+In XML, use a comment on a line of the flagged element:
+`<!-- # noqa: SD601 -->`. CSV files cannot carry one.
+
 Suppressed findings are counted and reported in the summary line so they
 never disappear silently.
 
 ## The checks
 
 Codes are grouped by family: **SD1xx** loops/N+1 · **SD2xx** ORM misuse ·
-**SD3xx** indexing · **SD4xx** storage. Run `--explain CODE` for the long
+**SD3xx** indexing · **SD4xx** storage · **SD5xx** network ·
+**SD6xx** XML/CSV data. Run `--explain CODE` for the long
 version of any of them.
 
 | Code  | Name | Severity | Detects |
 |-------|------|----------|---------|
-| SD101 | query-in-loop | error | `search`/`read_group`/`next_by_code`/… executed once per loop iteration |
+| SD101 | query-in-loop | error | `search`/`_read_group`/`next_by_code`/`exists`/`env.ref`/… executed once per loop iteration |
 | SD102 | write-in-loop | error | `write`/`create`/`unlink` per iteration; `create([listcomp])` in a loop is recognized as chunked batching and *not* flagged |
 | SD103 | query-in-compute | error | per-record query inside a compute method |
 | SD104 | query-in-create-write | error | per-record work inside `create()`/`write()` overrides |
@@ -164,15 +254,21 @@ version of any of them.
 | SD204 | sorted-after-search | info | `.sorted()` on a `search()` result — the sort belongs in `order=` |
 | SD205 | search-for-existence | warning | `search()` result used only as a truth test — add `limit=1` |
 | SD206 | sliced-search | warning | `search(...)[0]` / `[:N]` on an unlimited search — every row fetched to keep N; pass `limit=` |
-| SD207 | python-agg-after-search | warning | `sum()`/`max()`/`min()` over `mapped()` on a `search()` result — `read_group` returns the aggregate in one query |
-| SD301 | index-disabled | warning | `Many2one(index=False)` |
-| SD302 | unindexed-searched-field | warning | field used in a literal search domain but declared without `index=True` (cross-file; skips Selection/Boolean, non-stored compute/related, and unique-constraint columns) |
-| SD303 | ilike-domain | info | `like`/`ilike` in domains, unless the field has `index='trigram'` |
+| SD207 | python-agg-after-search | warning | `sum()`/`max()`/`min()` over `mapped()` on a `search()` result — `_read_group` returns the aggregate in one query |
+| SD208 | cron-search-no-limit | info | `search()` without `limit=` in a method with `cron` in its name |
+| SD209 | filtered-join-in-loop | info | `rows.filtered(lambda r: r.x == item)` inside `for item in ...` — quadratic; use `grouped()` |
+| SD302 | unindexed-searched-field | warning | field used in a literal search domain but declared without `index=True` (cross-file; includes Many2one, which Odoo does not index by default; skips Selection/Boolean, company-dependent fields, non-stored compute/related, and unique-constraint columns) |
+| SD303 | ilike-domain | info | `like`/`ilike`/`=ilike` in domains (`=like` only with a literal leading `%`), unless the field has `index='trigram'` |
 | SD304 | dotted-domain-x2many | info | dotted domain path through a One2many/Many2many — nested sub-select over the whole relation |
-| SD305 | order-unindexed-field | warning | `_order` sorts on a field declared without `index=True` — every default list view pays a full sort (cross-file, same skip-list as SD302) |
+| SD305 | order-unindexed-field | warning | `_order` sorts on a field declared without `index=True` — every default list view pays a full sort (cross-file, same skip-list as SD302, plus Many2one) |
 | SD401 | binary-in-table | warning | `fields.Binary(attachment=False)` |
-| SD402 | stored-compute-x2many-depends | error | `store=True` compute whose `@api.depends` path traverses a One2many/Many2many — a recompute grenade |
-| SD403 | stored-related-x2many | error | `related=` with `store=True` whose path traverses a One2many/Many2many — same grenade, framework-written |
+| SD402 | stored-compute-x2many-depends | error | `store=True` compute whose `@api.depends` path goes through a Many2one and then a x2many back to its own model (`partner_id.ticket_ids`) — a recompute grenade. A plain `line_ids.amount` total is fine |
+| SD403 | stored-related-x2many | error | `related=` with `store=True` on the same kind of path — same grenade, framework-written |
+| SD404 | stored-many2many-depends | info | stored compute/related that depends through a Many2many — one change recomputes every linked record |
+| SD501 | http-request-in-loop | error | `requests.*` once per loop iteration, with the transaction open |
+| SD502 | http-request-no-timeout | warning | `requests.*` without `timeout=` |
+| SD601 | rule-through-x2many | warning | record rule (`ir.rule`, or `ir.access` in XML/CSV) whose domain goes through a x2many |
+| SD602 | slow-compute-in-list | error | list or kanban view showing an unstored compute that queries per record |
 
 Loop findings classify to the most specific applicable code
 (SD103/104/105 by context) and fall back to SD101/SD102 when the specific
@@ -184,7 +280,8 @@ Severity vocabulary: `info` < `warning` < `error` (this is the ordering
 
 ## How it works
 
-Two passes over the whole path set:
+Two passes over the Python files; XML and `ir.access.csv` files of the linted
+addons are then matched against the result (`datafiles.py`):
 
 1. **Parsing** (`parsing.py`) — every file is `ast.parse`d and each Odoo
    model class is reduced to a `ModelClass`: its `_name`/`_inherit`, its
@@ -194,7 +291,8 @@ Two passes over the whole path set:
    (`Project.registry`: model name → field name → `FieldDecl`).
 
 2. **Scanning** (`scanner.py`) — with the full registry available, every
-   method (and module-level function — migration scripts, hooks) is walked
+   method, controllers included (and module-level function — migration
+   scripts, hooks) is walked
    by `FuncScanner`, a dataflow visitor that tracks:
    - which names hold recordsets: `self`, `env["..."]` aliases, loop
      variables over recordsets, chained calls like `.sudo().filtered()`,
@@ -225,12 +323,17 @@ perf_lint/
 ├── scanner.py      # pass 2: recordset dataflow + loop-aware query events
 ├── registry.py     # Checker base class, @register, ALL_CODES, EXPLAIN
 ├── runner.py       # toggles, noqa, file discovery, plugins, lint()
+├── datafiles.py    # XML/CSV with line numbers
+├── score.py        # `perf-lint score`: call graph, cost compounded by loops
+├── flow.py         # `perf-lint score model.method`: what the ORM triggers
 ├── output.py       # text/json rendering, --list-checks, --explain
 └── checks/
     ├── loops.py    # SD101-107
-    ├── orm.py      # SD201-207
-    ├── indexes.py  # SD301-305
-    └── storage.py  # SD401-403
+    ├── orm.py      # SD201-209
+    ├── indexes.py  # SD302-305
+    ├── storage.py  # SD401-404
+    ├── network.py  # SD501-502
+    └── data.py     # SD601-602
 ```
 
 ## Tests
@@ -353,7 +456,8 @@ multi-line statement.
 | Member | Contents |
 |--------|----------|
 | `project.modules` | every `ModuleCtx` in the run |
-| `project.field(model, name)` | the `FieldDecl` for a field, wherever it was declared (also across `_inherit` extensions) — `None` if unknown |
+| `project.field(model, name)` | the `FieldDecl` for a field, wherever it was declared (also across `_inherit` extensions and mixins) — `None` if unknown |
+| `project.data_files` | XML and `ir.access.csv` files, as `DataFile`; pass one to `self.finding` in place of `mod` |
 | `project.unique_cols` | model name → set of columns covered by UNIQUE constraints |
 
 The high-leverage move: **prefer the pre-digested events over raw AST.**

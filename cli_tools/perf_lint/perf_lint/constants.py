@@ -6,7 +6,7 @@ SEV_RANK = {s: i for i, s in enumerate(SEVERITIES)}
 # ORM methods that hit the database to read
 QUERY_METHODS = {
     "search", "search_count", "search_read", "search_fetch", "_search",
-    "read_group", "_read_group", "next_by_code", "execute",
+    "read_group", "_read_group", "next_by_code", "execute", "exists",
 }
 # ORM methods that write
 WRITE_METHODS = {"write", "create", "unlink", "copy"}
@@ -37,3 +37,5 @@ RELATIONAL = {"Many2one", "One2many", "Many2many"}
 INDEXABLE_OPS = {"=", "!=", "in", "not in", "<", "<=", ">", ">=", "=?"}
 # low-cardinality field types where an index is rarely worth flagging
 LOW_CARDINALITY = {"Selection", "Boolean"}
+# functions of the `requests` library that go out on the network
+HTTP_VERBS = {"get", "post", "put", "patch", "delete", "head", "request"}

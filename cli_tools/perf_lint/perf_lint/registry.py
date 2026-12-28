@@ -17,7 +17,7 @@ from __future__ import annotations
 import ast
 from typing import TYPE_CHECKING, Iterable
 
-from .model import Finding, ModuleCtx, Project
+from .model import DataFile, DataNode, Finding, ModuleCtx, Project
 
 if TYPE_CHECKING:
     from .runner import Config
@@ -55,7 +55,8 @@ class Checker:
         """Yield Findings needing the cross-file registry (runs once)."""
         return ()
 
-    def finding(self, code: str, mod: ModuleCtx, node: ast.stmt | ast.expr,
+    def finding(self, code: str, mod: ModuleCtx | DataFile,
+                node: ast.stmt | ast.expr | DataNode,
                 message: str | None = None) -> Finding:
         name, sev, summary = ALL_CODES[code]
         return Finding(mod.path, node.lineno, node.col_offset + 1,

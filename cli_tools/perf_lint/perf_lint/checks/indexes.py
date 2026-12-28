@@ -16,13 +16,10 @@ if TYPE_CHECKING:
 @register
 class IndexChecker(Checker):
     codes = {
-        "SD301": ("index-disabled", "warning",
-                  "Many2one declared with index=False"),
         "SD302": ("unindexed-searched-field", "warning",
                   "field searched in a domain but declared without index"),
         "SD303": ("ilike-domain", "info",
-                  "like/ilike in a domain — btree cannot help a leading "
-                  "wildcard"),
+                  "like/ilike in a domain — btree cannot serve it"),
         "SD304": ("dotted-domain-x2many", "info",
                   "dotted domain traverses a x2many — nested sub-select "
                   "over the whole relation"),
@@ -30,18 +27,17 @@ class IndexChecker(Checker):
                   "_order sorts on a field declared without index=True"),
     }
     explain = {
-        "SD301": "Many2one columns are indexed BY DEFAULT — index=False is "
-                 "someone turning that off. Every compute, group-by and "
-                 "portal page then seq-scans the table.",
         "SD302": "Heuristic, same-codebase only: the field appears in a "
                  "search domain with an indexable operator but its "
-                 "declaration has no index=True. At 40k rows that is a seq "
-                 "scan per lookup, growing linearly forever.",
+                 "declaration has no index=True. Many2one fields count too: "
+                 "Odoo creates no index on them unless asked. At 40k rows "
+                 "that is a seq scan per lookup, growing linearly forever.",
         "SD303": "('name', 'ilike', x) becomes ILIKE '%x%' — a leading "
-                 "wildcard no btree can serve. If fuzzy search is a real "
-                 "feature: index='trigram' on the field (pg_trgm GIN index, "
-                 "declarable in Odoo 19). Info-level because one scan is "
-                 "cheap; the multipliers (name_search per keystroke) are "
+                 "wildcard no btree can serve. =ilike adds none, but "
+                 "a case-insensitive match cannot use one either. If fuzzy "
+                 "search is a real feature: index='trigram' on the field "
+                 "(pg_trgm GIN index, declarable in Odoo 19). "
+                 "Info-level because one scan is cheap; the multipliers (name_search per keystroke) are "
                  "not.",
         "SD304": "Each dot in a domain becomes `id IN (SELECT ...)`; "
                  "through a One2many/Many2many that inner SELECT scans the "
@@ -60,20 +56,6 @@ class IndexChecker(Checker):
                  "first page. Same-codebase heuristic like SD302: only "
                  "fields declared in the linted source are checked.",
     }
-
-    def check_module(self, mod: ModuleCtx, project: Project,
-                     cfg: Config) -> Iterator[Finding]:
-        if not cfg.enabled("SD301"):
-            return
-        for klass in mod.models:
-            for f in klass.fields.values():
-                if f.ftype == "Many2one" and f.kw("index", True) is False:
-                    yield self.finding(
-                        "SD301", mod, f.node,
-                        f"{klass.model or klass.class_name}.{f.name}: "
-                        f"Many2one is indexed by default — index=False "
-                        f"forces a seq scan under every search/compute/"
-                        f"group-by")
 
     def check_project(self, project: Project,
                       cfg: Config) -> Iterator[Finding]:
@@ -94,13 +76,18 @@ class IndexChecker(Checker):
                             f"this becomes a nested sub-select over the "
                             f"whole relation; search the child model "
                             f"directly or store an aggregate")
-                if "like" in t.op and cfg.enabled("SD303"):
+                # =like adds no wildcard: only a literal leading % defeats btree
+                if "like" in t.op and cfg.enabled("SD303") and (
+                        not t.op.endswith("=like")
+                        or (const_str(t.value) or "").startswith("%")):
                     f = project.field(t.model, t.fname)
                     if f and f.kw("index") == "trigram":
                         continue
+                    why = ("case-insensitive match" if t.op.endswith("=ilike")
+                           else "leading wildcard")
                     yield self.finding(
                         "SD303", mod, t.node,
-                        f"('{t.fname}', '{t.op}', ...) — leading wildcard "
+                        f"('{t.fname}', '{t.op}', ...) — {why} "
                         f"defeats btree; declare index='trigram' if fuzzy "
                         f"search is intended")
                 if not cfg.enabled("SD302"):
@@ -118,8 +105,8 @@ class IndexChecker(Checker):
                     continue
                 if f.kw("index", False):  # True / 'btree_not_null' / ...
                     continue
-                if f.ftype == "Many2one":
-                    continue  # indexed by default; =False is SD301's job
+                if f.kw("company_dependent"):
+                    continue  # the ORM indexes these by default
                 if t.fname in project.unique_cols.get(t.model or "", set()):
                     continue  # unique constraint ships its own index
                 seen.add((t.model, t.fname))
@@ -192,7 +179,7 @@ class IndexChecker(Checker):
             if mod.is_context:
                 continue  # fall back to the search site in linted code
             for klass in mod.models:
-                if klass.model == model and \
-                        klass.fields.get(fdecl.name) is fdecl:
+                own = klass.fields.get(fdecl.name)
+                if klass.model == model and own and own.node is fdecl.node:
                     return mod, fdecl.node
         return None, None

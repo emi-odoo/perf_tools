@@ -33,7 +33,8 @@ def lint_sources(sources, select=None, ignore=None):
     with tempfile.TemporaryDirectory() as tmp:
         for name, src in sources.items():
             src = textwrap.dedent(src)
-            compile(src, name, "exec")  # broken fixture must fail the test
+            if name.endswith(".py"):
+                compile(src, name, "exec")  # broken fixture must fail the test
             with open(os.path.join(tmp, name), "w", encoding="utf-8") as fh:
                 fh.write(src)
         return lint([tmp], [], Config(select, ignore))
@@ -45,7 +46,7 @@ def lint_model(body, **kw):
         'class Ticket(models.Model):\n'
         '    _name = "my.ticket"\n\n'
         '    name = fields.Char(index=True)\n'
-        '    partner_id = fields.Many2one("res.partner")\n\n'
+        '    partner_id = fields.Many2one("res.partner", index=True)\n\n'
         + textwrap.indent(textwrap.dedent(body), "    ")
     )
     return lint_sources({"models.py": src}, **kw)
@@ -346,11 +347,24 @@ class OrmCheckTests(unittest.TestCase):
 class IndexCheckTests(unittest.TestCase):
     """SD30x — indexing."""
 
-    def test_sd301_many2one_index_disabled(self):
-        findings, _ = lint_model("""
-            company_id = fields.Many2one("res.company", index=False)
+    def _searched_many2one(self, options):
+        findings, _ = lint_model(f"""
+            team_id = fields.Many2one("my.team"{options})
+
+            def by_team(self, team):
+                return self.search([("team_id", "=", team.id)])
         """)
-        self.assertEqual(codes(findings), ["SD301"])
+        return codes(findings)
+
+    def test_sd302_many2one_is_not_indexed_by_default(self):
+        self.assertEqual(self._searched_many2one(""), ["SD302"])
+        self.assertEqual(self._searched_many2one(", index=False"), ["SD302"])
+
+    def test_sd302_indexed_many2one_is_clean(self):
+        self.assertEqual(self._searched_many2one(", index=True"), [])
+        # company-dependent fields get btree_not_null from the ORM
+        self.assertEqual(
+            self._searched_many2one(", company_dependent=True"), [])
 
     def test_sd302_searched_field_without_index_cross_file(self):
         findings, _ = lint_sources({
@@ -417,6 +431,19 @@ class IndexCheckTests(unittest.TestCase):
         """)
         self.assertEqual(codes(findings), ["SD303"])
         self.assertEqual(findings[0].severity, "info")
+
+    def test_sd303_equal_like_operators(self):
+        def lint_term(op, value):
+            return lint_model(f"""
+                def fuzzy(self, term):
+                    return self.search([("name", "{op}", {value})])
+            """)[0]
+
+        self.assertEqual(lint_term("=like", "term + '%'"), [])
+        self.assertEqual(codes(lint_term("=like", "'%x'")), ["SD303"])
+        findings = lint_term("=ilike", "term")
+        self.assertEqual(codes(findings), ["SD303"])
+        self.assertIn("case-insensitive", findings[0].message)
 
     def test_sd304_dotted_domain_through_one2many(self):
         findings, _ = lint_model("""
@@ -536,47 +563,88 @@ class StorageCheckTests(unittest.TestCase):
         """)
         self.assertEqual(codes(findings), [])
 
-    def test_sd402_stored_compute_through_one2many(self):
-        findings, _ = lint_sources({"partner.py": """
-            from odoo import api, fields, models
-
-
-            class Partner(models.Model):
-                _name = "my.partner"
-
-                ticket_ids = fields.One2many("my.ticket", "partner_id")
-                ticket_count = fields.Integer(
-                    compute="_compute_ticket_count", store=True)
-
-                @api.depends("ticket_ids")
-                def _compute_ticket_count(self):
-                    for rec in self:
-                        rec.ticket_count = len(rec.ticket_ids)
-        """})
-        self.assertEqual(codes(findings), ["SD402"])
-        self.assertEqual(findings[0].severity, "error")
-
-    def test_sd402_ids_name_heuristic_without_registry(self):
-        # line_ids is never declared: falls back to the *_ids name heuristic
-        findings, _ = lint_model("""
+    def _stored_compute(self, depends, fields=""):
+        findings, _ = lint_model(f"""
+            {fields}
             total = fields.Float(compute="_compute_total", store=True)
 
-            @api.depends("line_ids.amount")
+            @api.depends({depends})
             def _compute_total(self):
                 for rec in self:
                     rec.total = 0
         """)
+        return findings
+
+    def test_sd402_one2many_total_is_clean(self):
+        # one changed line recomputes one parent
+        lines = 'line_ids = fields.One2many("my.line", "ticket_id")'
+        self.assertEqual(self._stored_compute('"line_ids.amount"', lines), [])
+        self.assertEqual(self._stored_compute('"line_ids.amount"'), [])
+
+    def test_sd402_through_many2one_back_to_siblings(self):
+        # partner_id is declared; ticket_ids resolves by its *_ids name
+        findings = self._stored_compute('"partner_id.ticket_ids"')
+        self.assertEqual(codes(findings), ["SD402"])
+        self.assertEqual(findings[0].severity, "error")
+        self.assertIn("ticket_ids", findings[0].message)
+
+    def test_sd402_many2one_to_another_model_is_clean(self):
+        findings, _ = lint_sources({"eco.py": """
+            from odoo import api, fields, models
+
+
+            class Bom(models.Model):
+                _name = "my.bom"
+
+                operation_ids = fields.One2many("my.operation", "bom_id")
+                eco_ids = fields.One2many("my.eco", "bom_id")
+
+
+            class Eco(models.Model):
+                _name = "my.eco"
+
+                bom_id = fields.Many2one("my.bom")
+                operations = fields.Integer(compute="_compute_a", store=True)
+                siblings = fields.Integer(compute="_compute_b", store=True)
+
+                @api.depends("bom_id.operation_ids", "bom_id.unknown_ids")
+                def _compute_a(self):
+                    self.operations = 0
+
+                @api.depends("bom_id.eco_ids")
+                def _compute_b(self):
+                    self.siblings = 0
+        """})
+        self.assertEqual(codes(findings), ["SD402"])
+        self.assertIn("'siblings'", findings[0].message)
+
+    def test_sd404_stored_compute_through_many2many(self):
+        findings = self._stored_compute(
+            '"tag_ids.name"', 'tag_ids = fields.Many2many("my.tag")')
+        self.assertEqual(codes(findings), ["SD404"])
+        self.assertEqual(findings[0].severity, "info")
+
+    def test_sd402_wins_over_sd404_whatever_the_depends_order(self):
+        findings = self._stored_compute(
+            '"tag_ids.name", "partner_id.ticket_ids"',
+            'tag_ids = fields.Many2many("my.tag")')
         self.assertEqual(codes(findings), ["SD402"])
 
-    def test_sd403_stored_related_through_x2many(self):
+    def test_sd403_stored_related_back_to_siblings(self):
+        findings, _ = lint_model("""
+            first_name = fields.Char(
+                related="partner_id.ticket_ids.name", store=True)
+        """)
+        self.assertEqual(codes(findings), ["SD403"])
+        self.assertEqual(findings[0].severity, "error")
+
+    def test_sd403_stored_related_through_one2many_is_clean(self):
         findings, _ = lint_model("""
             line_ids = fields.One2many("my.line", "ticket_id")
             first_amount = fields.Float(
                 related="line_ids.amount", store=True)
         """)
-        self.assertEqual(codes(findings), ["SD403"])
-        self.assertEqual(findings[0].severity, "error")
-        self.assertIn("line_ids", findings[0].message)
+        self.assertEqual(codes(findings), [])
 
     def test_sd403_unstored_related_is_clean(self):
         findings, _ = lint_model("""
@@ -786,7 +854,8 @@ class AddonsPathTests(unittest.TestCase):
             class Partner(models.Model):
                 _name = "ctx.partner"
 
-                line_set = fields.One2many("ctx.line", "partner_id")
+                parent_id = fields.Many2one("ctx.partner")
+                line_set = fields.One2many("ctx.partner", "parent_id")
         """
         linted_src = """
             from odoo import fields, models
@@ -796,7 +865,7 @@ class AddonsPathTests(unittest.TestCase):
                 _inherit = "ctx.partner"
 
                 first_amount = fields.Float(
-                    related="line_set.amount", store=True)
+                    related="parent_id.line_set.amount", store=True)
         """
         with tempfile.TemporaryDirectory() as ctx, \
                 tempfile.TemporaryDirectory() as tmp:
@@ -1213,6 +1282,945 @@ class CliTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(main(["--explain", "sd201"]), 0)
         self.assertIn("unbounded-search-all", out.getvalue())
+
+
+class ScoreTests(unittest.TestCase):
+    """`perf-lint score`: cost compounded through calls and loops."""
+
+    @staticmethod
+    def score(body, extra="", args=()):
+        src = HEADER + (
+            "class Order(models.Model):\n"
+            '    _name = "my.order"\n'
+            '    line_ids = fields.One2many("my.line", "order_id")\n\n'
+            + textwrap.indent(textwrap.dedent(body), "    ")
+            + textwrap.dedent(extra))
+        with tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(tmp, "models.py", src)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                assert main(["score", tmp, "--format", "json", *args]) == 0
+        return {s["method"]: s for s in json.loads(out.getvalue())}
+
+    HELPER = """
+        def _helper(self):
+            return self.env["my.tag"].search([("a", "=", 1)])
+    """
+
+    def test_clean_helper_called_in_a_loop_is_multiplied(self):
+        scores = self.score(self.HELPER + """
+        def once(self):
+            self._helper()
+
+        def looped(self):
+            for order in self:
+                order._helper()
+        """)
+        self.assertEqual(scores["my.order._helper"]["score"], 1)
+        self.assertEqual(scores["my.order.once"]["score"], 1)
+        self.assertEqual(scores["my.order.looped"]["score"], 10)
+        self.assertEqual(scores["my.order.looped"]["own"], 0)
+        top = scores["my.order.looped"]["top"][0]
+        self.assertEqual(top["chain"],
+                         ["my.order.looped", "my.order._helper"])
+        self.assertEqual(top["what"], "search()")
+
+    def test_loops_multiply_across_models_and_calls(self):
+        scores = self.score("""
+            def confirm(self):
+                for order in self:
+                    order._prepare()
+
+            def _prepare(self):
+                for line in self.line_ids:
+                    line._check()
+        """, """
+
+            class Line(models.Model):
+                _name = "my.line"
+
+                def _check(self):
+                    self.env["my.tag"].search([("a", "=", 1)])
+        """)
+        self.assertEqual(scores["my.order._prepare"]["score"], 10)
+        self.assertEqual(scores["my.order.confirm"]["score"], 100)
+
+    def test_nested_loops_are_capped(self):
+        scores = self.score("""
+            def deep(self):
+                for a in self:
+                    for b in self:
+                        for c in self:
+                            for d in self:
+                                self.env["my.tag"].search([("a", "=", d)])
+        """)
+        self.assertEqual(scores["my.order.deep"]["score"], 1000)
+
+    def test_finding_adds_to_the_query_it_flags(self):
+        scores = self.score("""
+            def load(self):
+                return self.env["my.tag"].search([])
+        """)
+        # the query (1) + SD201, a warning (3)
+        self.assertEqual(scores["my.order.load"]["score"], 4)
+
+    def test_accepted_loop_is_not_multiplied(self):
+        body = """
+            def load(self):
+                for chunk in self:
+                    self.env["my.tag"].search([("a", "=", 1)]){}
+        """
+        name = "my.order.load"
+        self.assertEqual(self.score(body.format(""))[name]["score"], 10)
+        self.assertEqual(
+            self.score(body.format("  # noqa: SD101"))[name]["score"], 1)
+        self.assertEqual(self.score(
+            body.format(""), args=["--ignore", "SD1"])[name]["score"], 1)
+
+    def test_recursion_terminates(self):
+        scores = self.score("""
+            def ping(self):
+                for order in self:
+                    order.pong()
+
+            def pong(self):
+                self.env["my.tag"].search([("a", "=", 1)])
+                self.ping()
+        """)
+        self.assertEqual(scores["my.order.ping"]["score"], 10)
+        self.assertEqual(scores["my.order.pong"]["score"], 1)
+
+    def test_ormcached_method_is_not_followed(self):
+        scores = self.score("""
+            @tools.ormcache("self.id")
+            def _cached(self):
+                return self.env["my.tag"].search([("a", "=", 1)]).ids
+
+            def run(self):
+                for order in self:
+                    order._cached()
+        """)
+        self.assertNotIn("my.order.run", scores)
+
+    def test_unknown_receiver_is_matched_by_private_name_only(self):
+        scores = self.score("""
+            def get(self):
+                self.env["my.tag"].search([("a", "=", 1)])
+
+            def _fetch_tags(self):
+                self.env["my.tag"].search([("a", "=", 1)])
+
+            def public(self):
+                self.unknown_field.get()
+
+            def private(self):
+                self.unknown_field._fetch_tags()
+        """)
+        self.assertNotIn("my.order.public", scores)
+        self.assertEqual(scores["my.order.private"]["score"], 1)
+
+    def test_write_in_a_loop_pays_for_the_override(self):
+        scores = self.score("""
+            def write(self, vals):
+                self.env["my.tag"].search([("a", "=", 1)])
+                return super().write(vals)
+
+            def close(self):
+                for order in self:
+                    order.write({"a": 1})
+        """)
+        # super() is not a second query: (1 write + 1 search) x 10
+        self.assertEqual(scores["my.order.write"]["score"], 1)
+        self.assertEqual(scores["my.order.close"]["score"], 20)
+
+    def test_method_inherited_from_a_mixin(self):
+        scores = self.score("""
+            def run(self):
+                self._mixin_search()
+        """, """
+
+            class Mixin(models.AbstractModel):
+                _name = "my.mixin"
+
+                def _mixin_search(self):
+                    self.env["my.tag"].search([("a", "=", 1)])
+
+
+            class OrderExt(models.Model):
+                _name = "my.order"
+                _inherit = ["my.order", "my.mixin"]
+        """)
+        self.assertEqual(scores["my.order.run"]["score"], 1)
+
+    def test_context_methods_are_followed_but_not_listed(self):
+        with tempfile.TemporaryDirectory() as ctx, \
+                tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(ctx, "core.py", """
+                from odoo import models
+
+
+                class Order(models.Model):
+                    _name = "ctx.order"
+
+                    def _post(self):
+                        for order in self:
+                            self.env["ctx.tag"].search([("a", "=", order)])
+            """)
+            AddonsPathTests._write(tmp, "custom.py", """
+                from odoo import models
+
+
+                class Order(models.Model):
+                    _inherit = "ctx.order"
+
+                    def post_all(self):
+                        for order in self:
+                            order._post()
+            """)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                main(["score", tmp, "--addons-path", ctx, "--format", "json"])
+        scores = json.loads(out.getvalue())
+        self.assertEqual([(s["method"], s["score"]) for s in scores],
+                         [("ctx.order.post_all", 100)])
+
+    def test_text_output_and_top(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(tmp, "m.py", """
+                def one(env):
+                    env["my.tag"].search([("a", "=", 1)])
+
+
+                def many(env):
+                    for i in range(3):
+                        one(env)
+            """)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                main(["score", tmp, "--top", "1"])
+        self.assertIn("one > search() in 1 loop(s)", out.getvalue())
+        self.assertIn("1 of 2 method(s)", out.getvalue())
+
+
+class DeclarationMergeTests(unittest.TestCase):
+    """A field redefined or inherited keeps the attributes it already had."""
+
+    SEARCH = """
+        from odoo import fields, models
+
+
+        class Tag(models.Model):
+            _name = "my.tag"
+
+            code = fields.Char(index=True)
+
+
+        class TagExt(models.Model):
+            _inherit = "my.tag"
+
+            code = fields.Char(string="Label")
+
+            def find(self, code):
+                return self.search([("code", "=", code)])
+    """
+
+    def test_redefinition_keeps_the_index(self):
+        findings, _ = lint_sources({"tag.py": self.SEARCH})
+        self.assertEqual(codes(findings), [])
+
+    def test_annotated_field_is_known(self):
+        findings, _ = lint_sources({"tag.py": """
+            from odoo import fields, models
+
+
+            class Tag(models.Model):
+                _name = "my.tag"
+
+                code: str = fields.Char()
+
+                def find(self, code):
+                    return self.search([("code", "=", code)])
+        """})
+        self.assertEqual(codes(findings), ["SD302"])
+
+    def test_field_of_a_mixin_is_known(self):
+        findings, _ = lint_sources({"tag.py": """
+            from odoo import fields, models
+
+
+            class Mixin(models.AbstractModel):
+                _name = "my.mixin"
+
+                code = fields.Char()
+
+
+            class Tag(models.Model):
+                _name = "my.tag"
+                _inherit = ["my.mixin"]
+
+                def find(self, code):
+                    return self.search([("code", "=", code)])
+        """})
+        self.assertEqual(codes(findings), ["SD302"])
+        self.assertIn("my.tag.code", findings[0].message)
+
+    def _addons(self, *addons):
+        """Lint the last addon, the others being context."""
+        with tempfile.TemporaryDirectory() as ctx, \
+                tempfile.TemporaryDirectory() as tmp:
+            for i, (name, depends, src) in enumerate(addons):
+                base = tmp if i == len(addons) - 1 else ctx
+                os.makedirs(os.path.join(base, name))
+                AddonsPathTests._write(
+                    os.path.join(base, name), "__manifest__.py",
+                    repr({"name": name, "depends": depends}))
+                AddonsPathTests._write(
+                    os.path.join(base, name), "m.py", src)
+            return lint([tmp], [], Config(), [ctx])[0]
+
+    def test_context_addons_load_dependencies_first(self):
+        findings = self._addons(
+            ("a_product", [], """
+                from odoo import fields, models
+
+
+                class Product(models.Model):
+                    _name = "ctx.product"
+
+                    code = fields.Char(index=False)
+            """),
+            ("b_sale", ["a_product"], """
+                from odoo import fields, models
+
+
+                class Product(models.Model):
+                    _inherit = "ctx.product"
+
+                    code = fields.Char(index=True)
+            """),
+            ("target", ["b_sale"], """
+                from odoo import models
+
+
+                class Product(models.Model):
+                    _inherit = "ctx.product"
+
+                    def find(self, code):
+                        return self.search([("code", "=", code)])
+            """))
+        self.assertEqual(codes(findings), [])
+
+
+class ControllerTests(unittest.TestCase):
+    def test_query_in_a_controller_loop(self):
+        findings, _ = lint_sources({"main.py": """
+            from odoo import http
+            from odoo.http import request
+
+
+            class Portal(http.Controller):
+                def write(self, names):
+                    for name in names:
+                        request.env["my.tag"].search([("a", "=", name)])
+        """})
+        self.assertEqual(codes(findings), ["SD101"])
+
+    def test_self_is_not_a_recordset(self):
+        findings, _ = lint_sources({"client.py": """
+            class Client:
+                def send(self, chunks):
+                    for chunk in chunks:
+                        self.stream.write(chunk)
+        """})
+        self.assertEqual(codes(findings), [])
+
+
+class CatalogueTests(unittest.TestCase):
+    """SD208, SD209, SD5xx, SD6xx and the queries hidden in env.ref/exists."""
+
+    def lint_body(self, body, **files):
+        src = HEADER + ("class Order(models.Model):\n"
+                        '    _name = "my.order"\n\n'
+                        + textwrap.indent(textwrap.dedent(body), "    "))
+        return codes(lint_sources({"models.py": src, **files})[0])
+
+    def test_inherited_reference_field_is_a_record(self):
+        self.assertEqual(self.lint_body("""
+            target = fields.Reference("_selection_target")
+
+            def run(self):
+                for order in self:
+                    order.target.write({"a": 1})
+        """), ["SD102"])
+
+    def test_ref_and_exists_in_loop(self):
+        self.assertEqual(self.lint_body("""
+            def run(self):
+                for order in self:
+                    self.env.ref("base.eur")
+                    order.exists()
+        """), ["SD101", "SD101"])
+        self.assertEqual(self.lint_body("""
+            def run(self):
+                eur = self.env.ref("base.eur")
+                for order in self.exists():
+                    print(order, eur)
+        """), [])
+
+    def test_cron_search_without_limit(self):
+        body = """
+            def {name}(self):
+                return self.search([("state", "=", "new")]{limit})
+        """
+        found = self.lint_body(body.format(name="_cron_send", limit=""))
+        self.assertIn("SD208", found)
+        for name, limit in (("_cron_send", ", limit=100"), ("_send", "")):
+            self.assertNotIn(
+                "SD208", self.lint_body(body.format(name=name, limit=limit)))
+
+    def test_filtered_join(self):
+        body = """
+            def run(self, lines):
+                lines = self.env["my.line"].browse(lines)
+                for order in self:
+                    rows = {rows}
+                    print(rows)
+        """
+        self.assertEqual(self.lint_body(body.format(
+            rows="lines.filtered(lambda l: l.order_id == order)")), ["SD209"])
+        for clean in (
+                # a small set, different for each order
+                "order.line_ids.filtered(lambda l: l.partner_id == order.p)",
+                # not a comparison with the loop variable
+                "lines.filtered(lambda l: l.state == 'done')"):
+            self.assertEqual(self.lint_body(body.format(rows=clean)), [])
+
+    def test_http_requests(self):
+        self.assertEqual(self.lint_body("""
+            def send(self):
+                for order in self:
+                    requests.post("http://x", timeout=10)
+        """), ["SD501"])
+        self.assertEqual(self.lint_body("""
+            def send(self):
+                requests.post("http://x")
+                requests.post("http://x", timeout=10)
+                requests.post("http://x", **self._options())
+        """), ["SD502"])
+
+    RULE_MODELS = """
+        name = fields.Char()
+        team_id = fields.Many2one("my.team", index=True)
+        user_ids = fields.Many2many("res.users")
+    """
+
+    def test_xml_record_rule_through_x2many(self):
+        rule = """
+            <odoo><data>
+                <record id="rule" model="ir.rule">
+                    <field name="model_id" ref="model_my_order"/>
+                    <field name="domain_force">[('{path}', '=', 1)]</field>{end}
+                </record>
+            </data></odoo>
+        """
+        for path, end, expected in (
+                ("user_ids.active", "", ["SD601"]),
+                ("team_id.active", "", []),
+                ("user_ids.active", " <!-- # noqa: SD601 -->", [])):
+            self.assertEqual(self.lint_body(
+                self.RULE_MODELS,
+                **{"rules.xml": rule.format(path=path, end=end)}), expected)
+
+    def test_csv_access_through_x2many(self):
+        self.assertEqual(self.lint_body(self.RULE_MODELS, **{
+            "ir.access.csv":
+                "id,name,model_id,group_id/id,operation,domain\n"
+                "a,a,my.order,,r,\"[('user_ids.active', '=', True)]\"\n"
+                "b,b,my.order,,r,\"[('team_id.active', '=', True)]\"\n",
+        }), ["SD601"])
+
+    def test_slow_compute_shown_in_a_list(self):
+        body = """
+            total = fields.Integer(compute="_compute_total"{store})
+
+            def _compute_total(self):
+                for order in self:
+                    order.total = self.env["my.line"].search_count(
+                        [("order_id", "=", order.id)])
+        """
+        view = """
+            <odoo><record id="view" model="ir.ui.view">
+                <field name="model">my.order</field>
+                <field name="arch" type="xml">
+                    <{kind}><field name="total"/></{kind}>
+                </field>
+            </record></odoo>
+        """
+        for kind, store, expected in (
+                ("list", "", True), ("kanban", "", True), ("form", "", False),
+                ("list", ", store=True", False)):
+            found = self.lint_body(body.format(store=store),
+                                   **{"view.xml": view.format(kind=kind)})
+            self.assertEqual("SD602" in found, expected, (kind, store))
+
+    def test_broken_xml_is_reported(self):
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(
+                self.lint_body("", **{"bad.xml": "<odoo>"}), [])
+        self.assertIn("cannot parse", err.getvalue())
+
+
+class ScoreDiscoveryTests(unittest.TestCase):
+    """`perf-lint score model.method` finds the addons on its own."""
+
+    ADDON = """
+        from odoo import models
+
+
+        class Order(models.Model):
+            {declared} = "my.order"
+
+            def run(self):
+                {queries}
+                {parent}
+    """
+    QUERY = 'self.env["my.tag"].search([("a", "=", 1)]); '
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = os.path.realpath(tmp.name)
+        self.addCleanup(os.chdir, os.getcwd())
+        # each addon adds its own power of 10 to the score
+        self.addon("core/base_order", [], 1)
+        self.addon("core/other", ["base_order"], 1000)
+        self.addon("project/first", ["base_order"], 10)
+        self.addon("project/second", ["base_order"], 100)
+
+    def addon(self, path, depends, queries, **manifest):
+        base = os.path.join(self.root, path)
+        os.makedirs(os.path.join(base, "models"))
+        os.makedirs(os.path.join(base, "wizard"))
+        AddonsPathTests._write(
+            base, "__manifest__.py",
+            repr({"name": path, "depends": depends, **manifest}))
+        AddonsPathTests._write(
+            os.path.join(base, "models"), "order.py", self.ADDON.format(
+                declared="_inherit" if depends else "_name",
+                queries=self.QUERY * queries,
+                parent="return super().run()" if depends else "return True"))
+
+    def score(self, cwd, *args, code=0):
+        os.chdir(os.path.join(self.root, cwd))
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            try:
+                got = main(["score", "my.order.run", *args,
+                            "--format", "json"])
+            except SystemExit as exc:
+                got = exc.code
+        self.assertEqual(got, code, err.getvalue())
+        self.err = err.getvalue()
+        return json.loads(out.getvalue())["score"] if code == 0 else None
+
+    def config(self):
+        AddonsPathTests._write(
+            self.root, "odoo.conf", "[options]\naddons_path = core\n")
+
+    def test_current_folder_and_its_dependencies(self):
+        self.config()
+        self.assertEqual(self.score("project"), 111)
+        self.assertEqual(self.err, "")
+
+    def test_explicit_addons_path(self):
+        self.assertEqual(self.score("project", "--addons-path", "../core"),
+                         111)
+
+    def test_inside_one_addon(self):
+        self.config()
+        self.assertEqual(self.score("project/first"), 11)
+        # a subfolder without the method still means the whole addon
+        self.assertEqual(self.score("project/first/wizard"), 11)
+
+    def test_explicit_addon_by_name(self):
+        self.config()
+        self.assertEqual(self.score("project", "second"), 101)
+        # from the addons path, instead of the current folder
+        self.assertEqual(self.score("project", "other"), 1001)
+        self.score("project", "nope", code=2)
+        self.assertIn("no such path or addon: nope", self.err)
+
+    def _auto(self, depends=("base_order", "stock"), **manifest):
+        """Score `first` with a core/bridge addon of 1000 queries."""
+        self.config()
+        self.addon("core/stock", ["base_order"], 0)
+        self.addon("core/bridge", list(depends), 1000, **manifest)
+        return self.score("project", "first")
+
+    def test_auto_install_needs_all_its_triggers(self):
+        self.assertEqual(self._auto(auto_install=True), 11)
+
+    def test_auto_install_with_all_its_triggers(self):
+        # listed triggers only: `stock` comes along as a plain dependency
+        self.assertEqual(self._auto(auto_install=["base_order"]), 1011)
+        self.assertIn("included: bridge", self.err)
+
+    def test_auto_install_chain(self):
+        # sorted before the addon that makes it installable
+        self.addon("core/a_chained", ["bridge"], 0, auto_install=True)
+        self.assertEqual(self._auto(["base_order"], auto_install=True), 1011)
+        self.assertIn("bridge, a_chained", self.err)
+
+    def test_auto_install_skips_uninstallable_addons(self):
+        self.assertEqual(self._auto(["base_order"], auto_install=True,
+                                    installable=False), 11)
+
+    def test_auto_install_country(self):
+        self.addon("core/l10n_be", ["base_order"], 0, countries=["be"])
+        self.assertEqual(self._auto(["base_order"], auto_install=True,
+                                    countries=["be"]), 11)
+        self.addon("project/belgian", ["l10n_be"], 0)
+        self.assertEqual(self.score("project", "belgian"), 1001)
+
+    def test_auto_installed_addon_overrides_the_scored_one(self):
+        self.config()
+        for path, compute, queries in (
+                ("project/shop", "_compute_old", 5),
+                ("core/bridge", "_compute_new", 7)):
+            self.addon(path, ["shop" if "core" in path else "base_order"], 0,
+                       auto_install="core" in path)
+            AddonsPathTests._write(
+                os.path.join(self.root, path, "models"), "field.py", f"""
+                    from odoo import fields, models
+
+
+                    class Order(models.Model):
+                        _inherit = "my.order"
+
+                        total = fields.Integer(compute="{compute}")
+
+                        def {compute}(self):
+                            {self.QUERY * queries}
+                """)
+        os.chdir(os.path.join(self.root, "project"))
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()):
+            main(["score", "my.order.web_read", "shop", "--fields", "total",
+                  "--format", "json"])
+        self.assertIn(("computes read", 7), [
+            (g["why"], g["score"])
+            for g in json.loads(out.getvalue())["groups"]])
+
+    def test_missing_addons_path_is_reported(self):
+        self.assertEqual(self.score("project"), 110)
+        self.assertIn("no addons path found", self.err)
+
+
+class FlowScoreTests(unittest.TestCase):
+    """`perf-lint score model.method`: ORM side effects included."""
+
+    #: one query, in a method named after what is being tested
+    QUERY = 'self.env["my.tag"].search([("a", "=", 1)])'
+
+    def flow(self, target, body, *args, extra="", code=0):
+        src = HEADER + (
+            "class Order(models.Model):\n"
+            '    _name = "my.order"\n\n'
+            + textwrap.indent(textwrap.dedent(body), "    ")
+            + textwrap.dedent(extra)).replace("QUERY", self.QUERY)
+        with tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(tmp, "models.py", src)
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(
+                    ["score", target, *args, tmp, "--format", "json"]), code)
+        return json.loads(out.getvalue()) if code == 0 else None
+
+    @staticmethod
+    def groups(flow):
+        return {g["why"]: g["score"] for g in flow["groups"]}
+
+    COMPUTES = """
+        a = fields.Integer(compute="_compute_a")
+        b = fields.Integer(compute="_compute_b")
+
+        def _compute_a(self):
+            QUERY
+
+        def _compute_b(self):
+            QUERY
+            QUERY
+    """
+
+    def test_read_only_runs_the_requested_computes(self):
+        one = self.flow("my.order.web_read", self.COMPUTES, "--fields", "a")
+        self.assertEqual(self.groups(one)["computes read"], 1)
+        every = self.flow("my.order.web_read", self.COMPUTES)
+        self.assertEqual(self.groups(every)["computes read"], 3)
+        self.assertIn("upper bound", str(every["groups"]))
+
+    def test_one_compute_for_several_fields_counts_once(self):
+        flow = self.flow("my.order.web_read", """
+            a = fields.Integer(compute="_compute_ab")
+            b = fields.Integer(compute="_compute_ab")
+
+            def _compute_ab(self):
+                QUERY
+        """)
+        self.assertEqual(self.groups(flow)["computes read"], 1)
+
+    def _loop_over(self, options):
+        return self.flow("my.order.run", f"""
+            a = fields.Integer(compute="_compute_a"{options})
+
+            def _compute_a(self):
+                QUERY
+
+            def run(self):
+                for order in self:
+                    print(order.a)
+        """)["score"]
+
+    def test_compute_read_in_a_loop_runs_once_for_the_batch(self):
+        self.assertEqual(self._loop_over(""), 1)
+        self.assertEqual(self._loop_over(", recursive=True"), 10)
+        # stored: read from the table
+        self.assertEqual(self._loop_over(", store=True"), 0)
+
+    WRITE = """
+        a = fields.Integer()
+        through = fields.Integer(compute="_compute_through")
+        c = fields.Integer(compute="_compute_c", store=True)
+        unrelated = fields.Integer(compute="_compute_unrelated", store=True)
+
+        @api.depends("a")
+        def _compute_through(self):
+            QUERY
+
+        @api.depends("through", "c")
+        def _compute_c(self):
+            for order in self:
+                QUERY
+
+        def _compute_unrelated(self):
+            QUERY
+
+        @api.constrains("a")
+        def _check_a(self):
+            QUERY
+
+        @api.constrains("c")
+        def _check_c(self):
+            QUERY
+
+        @api.constrains("unrelated")
+        def _check_unrelated(self):
+            QUERY
+    """
+
+    def test_write_recomputes_and_checks_what_depends_on_the_field(self):
+        groups = self.groups(
+            self.flow("my.order.write", self.WRITE, "--fields", "a"))
+        # c, reached through an unstored field that does not run itself
+        self.assertEqual(groups["recompute"], 10)
+        # on the written field and on the recomputed one
+        self.assertEqual(groups["constraints"], 2)
+        self.assertEqual(groups["own code"], 1)
+
+    def test_write_without_fields_ranks_them(self):
+        rows = self.flow("my.order.write", self.WRITE)
+        # computed fields without inverse are not writable
+        self.assertEqual([(r["field"], r["score"]) for r in rows],
+                         [("a", 13)])
+
+    def test_create_runs_every_stored_compute_and_default(self):
+        groups = self.groups(self.flow("my.order.create", self.WRITE + """
+        d = fields.Integer(default=lambda self: self._default_d())
+
+        def _default_d(self):
+            QUERY
+        """))
+        self.assertEqual(groups["recompute"], 11)
+        self.assertEqual(groups["defaults"], 1)
+
+    def test_web_save_multi_writes_one_by_one(self):
+        body = """
+            a = fields.Integer()
+
+            def write(self, vals):
+                QUERY
+                return super().write(vals)
+        """
+        args = ("--fields", "a")
+        # the ORM's own UPDATE and fetch cost 1 each and stay grouped
+        self.assertEqual(
+            self.flow("my.order.web_save", body, *args)["score"], 3)
+        self.assertEqual(
+            self.flow("my.order.web_save_multi", body, *args)["score"], 12)
+
+    LINES = """
+        name = fields.Char()
+        {inverse}
+    """
+    LINE = """
+
+        class Line(models.Model):
+            _name = "my.line"
+
+            order_id = fields.Many2one("my.order"{index})
+            label = fields.Char(compute="_compute_label", store=True)
+
+            @api.depends("order_id.name")
+            def _compute_label(self):
+                pass
+    """
+
+    def _lookup(self, inverse="", index=""):
+        flow = self.flow("my.order.write", self.LINES.format(inverse=inverse),
+                         "--fields", "name",
+                         extra=self.LINE.format(index=index))
+        return self.groups(flow).get("record lookup")
+
+    def test_records_to_recompute_are_searched_without_one2many(self):
+        self.assertEqual(self._lookup(), 4)
+        self.assertEqual(self._lookup(index=", index=True"), 1)
+        self.assertIsNone(self._lookup(
+            inverse='line_ids = fields.One2many("my.line", "order_id")'))
+
+    def test_new_record_has_no_children_to_recompute(self):
+        flow = self.flow("my.order.create", self.LINES.format(inverse=""),
+                         extra=self.LINE.format(index=""))
+        self.assertNotIn("record lookup", self.groups(flow))
+
+    def test_assignment_in_a_loop_is_a_write(self):
+        flow = self.flow("my.order.close", """
+            a = fields.Integer()
+            total = fields.Integer(compute="_compute_total", store=True)
+
+            @api.depends("a")
+            def _compute_total(self):
+                QUERY
+
+            @api.constrains("a")
+            def _check_a(self):
+                QUERY
+
+            def close(self):
+                for order in self:
+                    order.a = 1
+        """)
+        # the constraint runs per write, the recompute once at flush
+        self.assertEqual(flow["score"], 11)
+
+    def test_lambda_argument_is_followed(self):
+        flow = self.flow("my.order.run", """
+            def _is_late(self):
+                QUERY
+
+            def run(self):
+                return self.filtered(lambda order: order._is_late())
+        """)
+        self.assertEqual(flow["score"], 10)
+
+    def test_ranking_ignores_what_the_orm_runs(self):
+        src = HEADER + (
+            "class Order(models.Model):\n"
+            '    _name = "my.order"\n\n'
+            + textwrap.indent(textwrap.dedent("""
+                a = fields.Integer(compute="_compute_a")
+
+                def _compute_a(self):
+                    QUERY
+
+                def run(self):
+                    return self.a
+            """), "    ")).replace("QUERY", self.QUERY)
+        with tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(tmp, "models.py", src)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                main(["score", tmp, "--format", "json"])
+        self.assertEqual([s["method"] for s in json.loads(out.getvalue())],
+                         ["my.order._compute_a"])
+
+    def test_circular_depends_ends(self):
+        flow = self.flow("my.order.write", """
+            a = fields.Integer(compute="_compute_a", store=True,
+                               readonly=False)
+            b = fields.Integer(compute="_compute_b", store=True)
+
+            @api.depends("b")
+            def _compute_a(self):
+                QUERY
+
+            @api.depends("a")
+            def _compute_b(self):
+                QUERY
+        """, "--fields", "a")
+        self.assertEqual(self.groups(flow)["recompute"], 1)
+
+    def test_unlink_updates_parents_and_runs_ondelete(self):
+        flow = self.flow("my.line.unlink", """
+            line_ids = fields.One2many("my.line", "order_id")
+            total = fields.Integer(compute="_compute_total", store=True)
+
+            @api.depends("line_ids.amount")
+            def _compute_total(self):
+                QUERY
+        """, extra="""
+
+            class Line(models.Model):
+                _name = "my.line"
+
+                order_id = fields.Many2one("my.order", index=True)
+                amount = fields.Integer()
+                double = fields.Integer(compute="_compute_double", store=True)
+
+                @api.depends("amount")
+                def _compute_double(self):
+                    QUERY
+
+                @api.ondelete(at_uninstall=False)
+                def _unlink_except_done(self):
+                    QUERY
+        """)
+        # `double` belongs to the deleted line: not recomputed
+        self.assertEqual(self.groups(flow), {
+            "own code": 1, "recompute": 1, "ondelete checks": 1})
+
+    def test_inherits_parent_field(self):
+        flow = self.flow("my.variant.write", """
+            name = fields.Char()
+
+            def write(self, vals):
+                QUERY
+                return super().write(vals)
+        """, "--fields", "name", extra="""
+
+            class Variant(models.Model):
+                _name = "my.variant"
+                _inherits = {"my.order": "order_id"}
+
+                order_id = fields.Many2one("my.order", index=True)
+        """)
+        self.assertEqual(flow["score"], 2)
+
+    def test_unresolved_is_reported(self):
+        flow = self.flow("my.order.write", """
+            a = fields.Integer()
+            b = fields.Integer(compute="_compute_b", store=True)
+
+            @api.depends("missing_id.name")
+            def _compute_b(self):
+                pass
+
+            def write(self, vals):
+                self.env["my.order"].write(dict(vals))
+                return super().write(vals)
+        """, "--fields", "a")
+        self.assertEqual(flow["unresolved"], {
+            "depends": ["my.order.b: missing_id.name"], "writes": 1})
+
+    def test_unknown_targets_exit_2(self):
+        for target, args in (("my.nope.write", ()), ("my.order.nope", ()),
+                             ("my.order.write", ("--fields", "nope"))):
+            self.flow(target, "a = fields.Integer()", *args, code=2)
 
 
 if __name__ == "__main__":

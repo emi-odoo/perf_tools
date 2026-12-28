@@ -52,7 +52,13 @@ class OrmMisuseChecker(Checker):
                   "limit= instead"),
         "SD207": ("python-agg-after-search", "warning",
                   "sum()/max()/min() over mapped() on a search() result — "
-                  "read_group does it in one query"),
+                  "_read_group does it in one query"),
+        "SD208": ("cron-search-no-limit", "info",
+                  "search() without limit= in a cron — all rows in one "
+                  "transaction"),
+        "SD209": ("filtered-join-in-loop", "info",
+                  ".filtered() on the loop variable — quadratic; group once "
+                  "with grouped()"),
     }
     explain = {
         "SD201": "search([]) with no domain and no limit loads the whole "
@@ -81,10 +87,35 @@ class OrmMisuseChecker(Checker):
                  "index. Only unlimited searches are flagged.",
         "SD207": "sum(records.mapped('amount')) loads every matching row "
                  "into the cache to reduce them to one number. "
-                 "read_group/_read_group returns the aggregate straight "
+                 "_read_group returns the aggregate straight "
                  "from SQL — one query, no rows materialized, and it "
                  "batches over many parents with groupby=.",
+        "SD208": "A cron that searches everything there is to do loads the "
+                 "whole backlog and handles it in one transaction: long "
+                 "locks, and everything is lost if it hits the time limit. "
+                 "Search with limit= and call _commit_progress() after "
+                 "each batch. Info-level: a domain may already keep the "
+                 "set small.",
+        "SD209": "for order in orders: lines.filtered(lambda l: l.order_id "
+                 "== order) reads every line for every order: 1000 orders "
+                 "with 10 lines are 10 million comparisons. "
+                 "lines.grouped('order_id') does it in one pass, then "
+                 "by_order.get(order). No query is involved, so it only "
+                 "matters on large sets.",
     }
+
+    def _check_cron(self, mod: ModuleCtx) -> Iterator[Finding]:
+        for ev in mod.query_events:
+            if ev.fname in SEARCHY and ev.method and ev.klass \
+                    and "cron" in ev.method.name.split("_") \
+                    and not ev.empty_domain \
+                    and not any(kw.arg == "limit" for kw in ev.node.keywords):
+                yield self.finding(
+                    "SD208", mod, ev.node,
+                    f"{ev.fname}() without limit= in {ev.method.name}() — "
+                    f"the backlog is processed in one transaction, and lost "
+                    f"on a timeout; work by batch and call "
+                    f"_commit_progress() after each")
 
     def check_module(self, mod: ModuleCtx, project: Project,
                      cfg: Config) -> Iterator[Finding]:
@@ -101,6 +132,15 @@ class OrmMisuseChecker(Checker):
                     "SD202", mod, node,
                     ".filtered() on a search() result — push the predicate "
                     "into the search domain so the DB does the filtering")
+        if cfg.enabled("SD208"):
+            yield from self._check_cron(mod)
+        if cfg.enabled("SD209"):
+            for node, klass, method in mod.filtered_join:
+                yield self.finding(
+                    "SD209", mod, node,
+                    ".filtered() compares every record with the loop "
+                    "variable, at every iteration — group the records once "
+                    "before the loop with grouped() and look them up")
         if cfg.enabled("SD203"):
             for node, klass, method in mod.len_search:
                 yield self.finding("SD203", mod, node)
@@ -147,7 +187,7 @@ class OrmMisuseChecker(Checker):
         field = f"'{fname}'" if fname else "a field"
         return (f"{agg}() over mapped({field}) on a search() result "
                 f"fetches every row to compute one number — "
-                f"read_group/_read_group with '{fname or '...'}:{agg}' "
+                f"_read_group with '{fname or '...'}:{agg}' "
                 f"returns it in a single query")
 
     def _existence_tests(self, mod: ModuleCtx) -> Iterator[Finding]:

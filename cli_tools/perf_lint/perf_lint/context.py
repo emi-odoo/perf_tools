@@ -13,7 +13,7 @@ import configparser
 import os
 import re
 import sys
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 MANIFEST = "__manifest__.py"
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv"}
@@ -21,18 +21,21 @@ SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv"}
 CONFIG_FILES = ("odools.toml", "odoo.conf", ".odoorc")
 
 
-def read_depends(addon_dir: str) -> list[str]:
-    """The `depends` list of an addon's manifest ([] on any problem)."""
+def read_manifest(addon_dir: str) -> dict[str, Any]:
+    """An addon's manifest ({} on any problem)."""
     path = os.path.join(addon_dir, MANIFEST)
     try:
         with open(path, encoding="utf-8") as fh:
             data = ast.literal_eval(fh.read())
     except (OSError, ValueError, SyntaxError, TypeError):
         print(f"perf_lint: cannot parse manifest: {path}", file=sys.stderr)
-        return []
-    if not isinstance(data, dict):
-        return []
-    return [d for d in data.get("depends", []) if isinstance(d, str)]
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_depends(addon_dir: str) -> list[str]:
+    return [d for d in read_manifest(addon_dir).get("depends", [])
+            if isinstance(d, str)]
 
 
 def target_addon_dirs(paths: Iterable[str]) -> set[str]:
@@ -163,10 +166,58 @@ def direct_addons(parent: str) -> dict[str, str]:
             if os.path.isfile(os.path.join(parent, e, MANIFEST))}
 
 
-def context_addon_dirs(paths: list[str],
-                       context_paths: list[str]) -> list[str]:
+def dependency_order(addon_dirs: Iterable[str]) -> list[str]:
+    """The addon directories, each one after those it depends on."""
+    by_name = {os.path.basename(d): d for d in sorted(addon_dirs)}
+    ordered: dict[str, None] = {}
+    seen: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in by_name and name not in seen:
+            seen.add(name)
+            for dep in read_depends(by_name[name]):
+                visit(dep)
+            ordered[by_name[name]] = None
+
+    for name in by_name:
+        visit(name)
+    return list(ordered)
+
+
+def _auto_installed(index: dict[str, str], targets: set[str],
+                    seen: set[str], resolved: list[str],
+                    visit: Callable[[str], None]) -> list[str]:
+    """Load the addons whose auto_install triggers are all loaded, until
+    there are no more; same rule as Odoo's button_install().
+
+    Odoo compares `countries` with those of the companies; here, with those
+    of the addons loaded so far."""
+    waiting = {}
+    for name, addon in sorted(index.items()):
+        data = read_manifest(addon) if name not in seen else {}
+        auto = data.get("auto_install", False)
+        if auto is not False and data.get("installable", True):
+            triggers = data.get("depends", []) if auto is True else auto
+            waiting[name] = set(triggers), set(data.get("countries", []))
+    countries = {c for addon in [*targets, *resolved]
+                 for c in read_manifest(addon).get("countries", [])}
+    added: list[str] = []
+    while ready := [name for name, (triggers, where) in waiting.items()
+                    if triggers <= seen
+                    and (not where or where & countries)]:
+        for name in ready:
+            del waiting[name]
+            if name not in seen:
+                visit(name)
+                added.append(name)
+    return added
+
+
+def context_addon_dirs(paths: list[str], context_paths: list[str],
+                       auto_install: bool = False) -> list[str]:
     """Directories of the context addons the lint targets depend on,
-    transitively, plus the implicit `base` when present.
+    transitively, plus the implicit `base` when present, and with
+    `auto_install` those Odoo would install along with them.
 
     When no manifest is found in (or above) the targets, falls back to the
     raw context paths — a full crawl beats silently losing the registry."""
@@ -186,23 +237,32 @@ def context_addon_dirs(paths: list[str],
         + sorted({os.path.dirname(d) for d in targets})
     for parent in local:
         index.update(direct_addons(parent))
-    queue = ["base"] if "base" in index else []  # every addon depends on it
-    for d in sorted(targets):
-        queue.extend(read_depends(d))
     seen = {os.path.basename(d) for d in targets}  # targets are linted
     resolved: list[str] = []
     missing: set[str] = set()
-    while queue:
-        name = queue.pop(0)
+
+    def visit(name: str) -> None:
         if name in seen:
-            continue
+            return
         seen.add(name)
         addon = index.get(name)
         if addon is None:
             missing.add(name)
-            continue
-        resolved.append(addon)
-        queue.extend(read_depends(addon))
+            return
+        for dep in read_depends(addon):
+            visit(dep)
+        resolved.append(addon)  # after its dependencies, which it may extend
+
+    if "base" in index:  # every addon depends on it
+        visit("base")
+    for d in sorted(targets):
+        for dep in read_depends(d):
+            visit(dep)
+    if auto_install:
+        added = _auto_installed(index, targets, seen, resolved, visit)
+        if added:
+            print(f"perf_lint: auto-installed addons included: "
+                  f"{', '.join(added)}", file=sys.stderr)
     for name in sorted(missing):
         print(f"perf_lint: addons-path: dependency '{name}' not found",
               file=sys.stderr)

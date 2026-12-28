@@ -42,7 +42,8 @@ class LoopQueryChecker(Checker):
                   "raw cr.execute() inside a loop"),
     }
     explain = {
-        "SD101": "A search/read_group/next_by_code per loop iteration turns "
+        "SD101": "A search/_read_group/next_by_code/exists/env.ref per loop "
+                 "iteration turns "
                  "one operation into N round-trips. Hoist it out: one "
                  "_read_group/search over the whole set, then a dict lookup "
                  "per record.",
@@ -76,7 +77,8 @@ class LoopQueryChecker(Checker):
             return "SD105"
         if m and m.is_compute:
             return "SD103"
-        if m and ev.klass and m.name in ("create", "write"):
+        if m and ev.klass and ev.klass.is_model \
+                and m.name in ("create", "write"):
             return "SD104"
         return "SD101" if ev.kind == "read" else "SD102"
 
@@ -104,7 +106,10 @@ class LoopQueryChecker(Checker):
                 continue
             msg = (f"{ev.fname}() runs once per iteration in {where}()"
                    f"{self._context(specific)}")
-            if ev.fname == "next_by_code":
+            if ev.fname == "env.ref":
+                msg += ("; the id is cached but every env.ref() still "
+                        "checks that the record exists, with a SELECT")
+            elif ev.fname == "next_by_code":
                 msg += ("; next_by_code() costs 2 queries per call and has "
                         "no batch API — consider assigning references from "
                         "id after create")

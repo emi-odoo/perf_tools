@@ -8,11 +8,12 @@ import ast
 
 from .astutils import const_str, is_cursor, is_env
 from .constants import (
-    CHAIN_METHODS, DOMAIN_METHODS, FLUSH_METHODS, PER_RECORD_LAMBDA,
+    CHAIN_METHODS, DOMAIN_METHODS, FLUSH_METHODS, HTTP_VERBS,
+    PER_RECORD_LAMBDA,
     PY_AGGREGATES, QUERY_METHODS, RELATIONAL, SEARCHY, WRITE_METHODS,
 )
 from .model import (
-    DomainTerm, MethodInfo, ModelClass, ModuleCtx, Project, QueryEvent,
+    CallSite, DomainTerm, FieldAccess, MethodInfo, ModelClass, ModuleCtx, Project, QueryEvent,
 )
 
 #: what a name/expression holds:
@@ -38,6 +39,27 @@ def _has_limit(call: ast.Call) -> bool:
     return any(kw.arg == "limit" for kw in call.keywords)
 
 
+def _names(node: ast.AST) -> set[str]:
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _written_fields(call: ast.Call) -> list[str] | None:
+    """Field names in write({...}) / create({...}) / create([{...}])."""
+    arg = call.args[0] if call.args else None
+    vals = ([arg.elt] if isinstance(arg, ast.ListComp)
+            else arg.elts if isinstance(arg, ast.List) else [arg])
+    names: list[str] = []
+    for val in vals:
+        if not isinstance(val, ast.Dict):
+            return None
+        for key in val.keys:
+            name = const_str(key)
+            if name is None:
+                return None
+            names.append(name)
+    return names
+
+
 class FuncScanner(ast.NodeVisitor):
     """Walks one function, tracking which names hold recordsets, which
     statements execute inside a loop, and every ORM query/write call."""
@@ -49,14 +71,19 @@ class FuncScanner(ast.NodeVisitor):
         self.klass = klass
         self.method = method
         self.symbols: dict[str, Resolved] = {}
-        if klass and klass.model:
+        if klass and klass.is_model:
             self.symbols["self"] = ("model", klass.model)
-        elif klass:
-            self.symbols["self"] = ("model", None)
         self.loops: list[ast.AST] = []
-        self.lambda_loops: set[ast.Lambda] = set()
+        #: per-record lambda -> the recordset it runs over, when known
+        self.lambda_loops: dict[ast.Lambda, Resolved | None] = {}
         #: name -> the search() call it was assigned from (for limit= checks)
         self.search_origin: dict[str, ast.Call] = {}
+
+    def visit(self, node: ast.AST) -> None:
+        if isinstance(node, ast.expr):
+            self.mod.loop_depth.setdefault(
+                (node.lineno, node.col_offset), len(self.loops))
+        super().visit(node)
 
     # -- recordset resolution ---------------------------------------------
     def resolve(self, e: ast.AST, depth: int = 0) -> Resolved | None:
@@ -74,7 +101,8 @@ class FuncScanner(ast.NodeVisitor):
             if fdecl:  # known field: recordset only if relational
                 if fdecl.ftype in RELATIONAL:
                     return ("record", fdecl.comodel)
-                return None
+                # a Reference points to a record of any model
+                return ("record", None) if fdecl.ftype == "Reference" else None
             # unknown attribute on a recordset: assume it may be one too
             return ("record", None)
         if isinstance(e, ast.Subscript):
@@ -147,9 +175,15 @@ class FuncScanner(ast.NodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         if node in self.lambda_loops:  # runs once per record
+            outer = self.symbols
+            over = self.lambda_loops[node]
+            if over and node.args.args:
+                self.symbols = {**outer,
+                                node.args.args[0].arg: ("record", over[1])}
             self.loops.append(node)
             self.visit(node.body)
             self.loops.pop()
+            self.symbols = outer
         else:
             self.generic_visit(node)
 
@@ -171,6 +205,29 @@ class FuncScanner(ast.NodeVisitor):
                     self.search_origin.pop(t.id, None)
             else:
                 self.visit(t)
+
+    # -- fields ---------------------------------------------------------------
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        owner = self.resolve(node.value)
+        if owner:
+            self._add_access(owner[1], node.attr,
+                             isinstance(node.ctx, ast.Store))
+        self.generic_visit(node)
+
+    def _add_path(self, model: str | None, path: str) -> None:
+        """The fields read by mapped('partner_id.name')."""
+        for name in path.split("."):
+            self._add_access(model, name, False)
+            fdecl = self.project.field(model, name)
+            model = fdecl.comodel if fdecl else None
+
+    def _add_access(self, model: str | None, name: str,
+                    is_write: bool) -> None:
+        if model and (self.project.field(model, name)
+                      or self.project.delegates.get(model)):
+            self.mod.accesses.append(FieldAccess(
+                model, name, is_write, len(self.loops), self.klass,
+                self.method))
 
     # -- subscripts -----------------------------------------------------------
     def visit_Subscript(self, node: ast.Subscript) -> None:
@@ -207,7 +264,7 @@ class FuncScanner(ast.NodeVisitor):
         if isinstance(func, ast.Attribute) and func.attr in PER_RECORD_LAMBDA:
             for a in list(node.args) + [kw.value for kw in node.keywords]:
                 if isinstance(a, ast.Lambda):
-                    self.lambda_loops.add(a)
+                    self.lambda_loops[a] = self.resolve(func.value)
 
         if isinstance(func, ast.Name) and func.id == "len" and node.args:
             a = node.args[0]
@@ -227,13 +284,46 @@ class FuncScanner(ast.NodeVisitor):
                     self.mod.agg_over_search.append(
                         (node, self.klass, self.method))
 
+        if isinstance(func, ast.Name):
+            self.mod.calls.append(CallSite(
+                node, func.id, None, True, False, self.klass, self.method))
+        elif isinstance(func, ast.Attribute) and self.klass \
+                and not self.klass.is_model \
+                and isinstance(func.value, ast.Name) \
+                and func.value.id == "self":
+            self.mod.calls.append(CallSite(
+                node, func.attr, self.klass.owner(self.mod.path), False,
+                False, self.klass, self.method))
+        elif isinstance(func, ast.Attribute) \
+                and (called_on := self.resolve(func.value)):
+            is_super = (isinstance(func.value, ast.Call)
+                        and isinstance(func.value.func, ast.Name)
+                        and func.value.func.id == "super"
+                        and func.attr == self.method.name)
+            self.mod.calls.append(CallSite(
+                node, func.attr, called_on[1], False, is_super,
+                self.klass, self.method,
+                _written_fields(node) if func.attr in WRITE_METHODS
+                else None))
+            path = const_str(node.args[0]) if node.args else None
+            if func.attr in PER_RECORD_LAMBDA and path:
+                self._add_path(called_on[1], path)
+
         if isinstance(func, ast.Attribute):
             fname = func.attr
-            if fname == "execute":
+            if fname in HTTP_VERBS and isinstance(func.value, ast.Name) \
+                    and func.value.id == "requests":
+                self.mod.http_requests.append(node)
+            elif fname == "ref" and is_env(func.value):
+                self._add_event(node, "env.ref", "read", None)
+            elif fname == "execute":
                 if is_cursor(func.value):
                     self._add_event(node, fname, "read", None)
             elif fname in ("filtered", "sorted"):
                 recv = self.resolve(func.value)
+                if recv and self._joins_the_loop(node):
+                    self.mod.filtered_join.append(
+                        (node, self.klass, self.method))
                 if recv and recv[0] == "search_result":
                     lst = (self.mod.filtered_after_search
                            if fname == "filtered"
@@ -251,6 +341,35 @@ class FuncScanner(ast.NodeVisitor):
                     kind = "write" if fname in WRITE_METHODS else "read"
                     self._add_event(node, fname, kind, recv[1])
         self.generic_visit(node)
+
+    def _joins_the_loop(self, call: ast.Call) -> bool:
+        """rows.filtered(lambda r: r.x == item...) in `for item in items`,
+        where `rows` is the same set at every iteration."""
+        fn = call.args[0] if call.args else None
+        if not (isinstance(fn, ast.Lambda) and fn.args.args
+                and isinstance(call.func, ast.Attribute)):
+            return False
+        targets = {n.id for loop in self.loops for t in (
+            [loop.target] if isinstance(loop, ast.For)
+            else [g.target for g in getattr(loop, "generators", ())])
+            for n in ast.walk(t) if isinstance(n, ast.Name)}
+        # names set in the loop body change with the iteration as well
+        changing = targets | {
+            n.id for loop in self.loops for n in ast.walk(loop)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        if changing & _names(call.func.value):
+            return False
+        param = fn.args.args[0].arg
+        tests = fn.body.values if isinstance(fn.body, ast.BoolOp) \
+            and isinstance(fn.body.op, ast.And) else [fn.body]
+        return any(
+            isinstance(t, ast.Compare) and len(t.ops) == 1
+            and isinstance(t.ops[0], ast.Eq)
+            and any(param in _names(a) and param not in _names(b)
+                    and targets & _names(b)
+                    for a, b in ((t.left, t.comparators[0]),
+                                 (t.comparators[0], t.left)))
+            for t in tests)
 
     def _add_event(self, node: ast.Call, fname: str, kind: str,
                    model: str | None) -> None:
@@ -281,16 +400,14 @@ class FuncScanner(ast.NodeVisitor):
 
 
 def scan_module(mod: ModuleCtx, project: Project) -> None:
-    """Scan every method of every model class, plus module-level functions
-    (migration scripts, hooks)."""
-    for klass in mod.models:
+    """Scan every method of every class, controllers included, plus
+    module-level functions (migration scripts, hooks)."""
+    for klass in mod.models + mod.other_classes:
         for m in klass.methods.values():
             scanner = FuncScanner(mod, project, klass, m)
             for stmt in m.node.body:
                 scanner.visit(stmt)
-    for node in mod.tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            m = MethodInfo(node, node.name)
-            scanner = FuncScanner(mod, project, None, m)
-            for stmt in node.body:
-                scanner.visit(stmt)
+    for m in mod.functions:
+        scanner = FuncScanner(mod, project, None, m)
+        for stmt in m.node.body:
+            scanner.visit(stmt)
