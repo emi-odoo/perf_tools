@@ -20,7 +20,7 @@ import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from perf_lint import Config, lint  # noqa: E402
+from perf_lint import Config, cache, lint  # noqa: E402
 from perf_lint.cli import main  # noqa: E402
 from perf_lint.parsing import analyze_file  # noqa: E402
 
@@ -2814,7 +2814,9 @@ class FlowScoreTests(unittest.TestCase):
                              ({"my.order.run": 3}, ["app/order.py"]))
             # unless their code now means something else
             write("app/order.py", field % "my.big")
-            self.assertEqual(score("my.order.run")[0], {"my.order.run": 3})
+            self.assertEqual(score("my.order.run"),
+                             ({"my.order.run": 3},
+                              ["app/order.py", "lib/order.py"]))
             write("lib/order.py", lib.replace("QUERY", "QUERY; QUERY"))
             self.assertEqual(score("my.order.other"),
                              ({"my.order.other": 2}, every))
@@ -2822,6 +2824,71 @@ class FlowScoreTests(unittest.TestCase):
             write("lib/broken.py", "(")  # reported by every run
             for _run in range(2):
                 self.assertIn("lib/broken.py", score("my.order.run")[1])
+
+    def test_cache_shared_by_projects(self):
+        def score(project, *args):
+            """(output, the files parsed)"""
+            root, parsed = os.path.join(tmp, project), []
+
+            def spy(path, errors):
+                parsed.append(os.path.relpath(path, root))
+                return analyze_file(path, errors)
+
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    unittest.mock.patch("perf_lint.runner.analyze_file", spy):
+                self.assertEqual(main([
+                    "score", *args, os.path.join(root, "app"),
+                    "--addons-path", root, "--json"]), 0)
+            return json.loads(out.getvalue()), sorted(
+                p for p in parsed if "manifest" not in p)
+
+        lib = HEADER + f"""class Order(models.Model):
+    _name = "my.order"
+
+    def render(self):
+        {self.QUERY}
+
+
+class Portal(http.Controller):
+    def page(self):
+        for _i in range(3):
+            self._values()
+
+    def _values(self):
+        request.env["my.order"].render()
+"""
+        app = HEADER + """class Order(models.Model):
+    _inherit = "my.order"
+
+    def run(self):
+        self.render()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            for project, depends in (("one", ["lib"]),
+                                     ("two", ["lib", "more"])):
+                for addon, needs, code in (("app", depends, app),
+                                           ("lib", [], lib),
+                                           ("more", [], "")):
+                    folder = os.path.join(tmp, project, addon)
+                    os.makedirs(folder)
+                    AddonsPathTests._write(folder, "__manifest__.py",
+                                           repr({"depends": needs}))
+                    AddonsPathTests._write(folder, "code.py", code)
+            self.assertEqual(score("one", "my.order.run"),
+                             ({"my.order.run": 1}, ["app/code.py",
+                                                    "lib/code.py"]))
+            # in another folder, with one more dependency
+            self.assertEqual(score("two", "my.order.run"),
+                             ({"my.order.run": 1}, ["app/code.py",
+                                                    "more/code.py"]))
+            # the calls inside a controller are found by its path
+            root = os.path.join(tmp, "two")
+            graph = cache.graph([os.path.join(root, "app")], [], Config(),
+                                [os.path.join(root, "lib")], [])
+            page = os.path.join(root, "lib", "code.py") + ":Portal"
+            self.assertEqual(graph.units[page, "page"].calls,
+                             [((page, "_values"), 1)])
 
     def test_damaged_cache(self):
         with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(

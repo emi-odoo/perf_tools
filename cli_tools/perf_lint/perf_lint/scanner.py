@@ -13,7 +13,8 @@ from .constants import (
     PY_AGGREGATES, QUERY_METHODS, RELATIONAL, SEARCHY, WRITE_METHODS,
 )
 from .model import (
-    CallSite, DomainTerm, FieldAccess, MethodInfo, ModelClass, ModuleCtx, Project, QueryEvent,
+    CallSite, DomainTerm, FieldAccess, FieldInfo, MethodInfo, ModelClass,
+    ModuleCtx, Project, QueryEvent,
 )
 
 #: what a name/expression holds:
@@ -87,6 +88,11 @@ class FuncScanner(ast.NodeVisitor):
                 (node.lineno, node.col_offset), len(self.loops))
         super().visit(node)
 
+    def _field(self, model: str | None, name: str) -> FieldInfo:
+        info = self.project.field_info(model, name)
+        self.mod.looked_up[model, name] = info
+        return info
+
     # -- recordset resolution ---------------------------------------------
     def resolve(self, e: ast.AST, depth: int = 0) -> Resolved | None:
         if depth > 8:
@@ -99,12 +105,12 @@ class FuncScanner(ast.NodeVisitor):
             base = self.resolve(e.value, depth + 1)
             if not base:
                 return None
-            fdecl = self.project.field(base[1], e.attr)
-            if fdecl:  # known field: recordset only if relational
-                if fdecl.ftype in RELATIONAL:
-                    return ("record", fdecl.comodel)
+            ftype, comodel, _delegates = self._field(base[1], e.attr)
+            if ftype:  # known field: recordset only if relational
+                if ftype in RELATIONAL:
+                    return ("record", comodel)
                 # a Reference points to a record of any model
-                return ("record", None) if fdecl.ftype == "Reference" else None
+                return ("record", None) if ftype == "Reference" else None
             if e.attr == "_origin":
                 return base
             if e.attr.startswith("_"):  # _context, _ids, _fields...
@@ -279,7 +285,7 @@ class FuncScanner(ast.NodeVisitor):
                       else self._browse_in_loop(node.value))
             if browse and self.loops and isinstance(node.ctx, ast.Load) \
                     and node.attr != "id" \
-                    and self.project.field(owner[1], node.attr) \
+                    and self._field(owner[1], node.attr)[0] \
                     and all(browse is not hit[0]
                             for hit in self.mod.browse_in_loop):
                 self.mod.browse_in_loop.append(
@@ -292,13 +298,12 @@ class FuncScanner(ast.NodeVisitor):
         """The fields read by mapped('partner_id.name')."""
         for name in path.split("."):
             self._add_access(model, name, False)
-            fdecl = self.project.field(model, name)
-            model = fdecl.comodel if fdecl else None
+            model = self._field(model, name)[1]
 
     def _add_access(self, model: str | None, name: str,
                     is_write: bool) -> None:
-        if model and (self.project.field(model, name)
-                      or self.project.delegates.get(model)):
+        ftype, _comodel, delegates = self._field(model, name)
+        if model and (ftype or delegates):
             self.mod.accesses.append(FieldAccess(
                 model, name, is_write, len(self.loops), self.klass,
                 self.method))

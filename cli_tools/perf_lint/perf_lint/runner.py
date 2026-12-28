@@ -73,7 +73,7 @@ def _walk(paths: Iterable[str], suffixes: tuple[str, ...],
             errors.append(path)
             continue
         for root, dirs, files in os.walk(path):
-            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
             for fn in sorted(files):
                 if fn.endswith(suffixes):
                     yield os.path.join(root, fn)
@@ -110,7 +110,7 @@ def analyze(
         paths: list[str], excludes: list[str], cfg: Config,
         context_paths: list[str] | None = None,
         context_dirs: list[str] | None = None,
-        saved_context: tuple[str, list[ModuleCtx]] | None = None,
+        saved: dict[str, ModuleCtx] | None = None,
 ) -> tuple[Project, list[Finding], int]:
     """Analyze paths and run every registered checker.
 
@@ -119,7 +119,7 @@ def analyze(
     never reported on. Only the addons the targets transitively depend on
     (per __manifest__.py) are parsed; without a target manifest the whole
     context tree is. `context_dirs` are these addons, when already known,
-    and `saved_context` their modules from an earlier run, see cache.py.
+    and `saved` their files scanned by an earlier run, see cache.py.
     Returns (project, findings, n_suppressed)."""
     project = Project()
     modules: list[ModuleCtx] = []
@@ -136,13 +136,12 @@ def analyze(
     if context_dirs:
         if targets:  # else these are not addons but whole trees
             load_order = targets.union(context_dirs)
-        context = saved_context[1] if saved_context else []
-        for path in () if saved_context else iter_py_files(
-                context_dirs, excludes):
+        for path in iter_py_files(context_dirs, excludes):
             if path in seen:  # lint target, or overlapping context dirs
                 continue
             seen.add(path)
-            ctx = analyze_file(path, project.context_errors)
+            ctx = saved.get(path) if saved else None
+            ctx = ctx or analyze_file(path, project.context_errors)
             if ctx:
                 ctx.is_context = True
                 context.append(ctx)
@@ -151,9 +150,14 @@ def analyze(
     for mod in sorted(context + modules,
                       key=lambda m: _addon_rank(m.path, rank)):
         project.add(mod)
-    if saved_context and saved_context[0] != project.signature():
-        # what a dependency's code means may have changed
-        return analyze(paths, excludes, cfg, context_dirs=context_dirs)
+    for i, mod in enumerate(project.modules):
+        # a field it uses is another one here: scan it again
+        if any(project.field_info(*key) != info
+               for key, info in mod.looked_up.items()):
+            ctx = analyze_file(mod.path, project.context_errors)
+            assert ctx  # same content as when it was saved
+            ctx.is_context = True
+            project.modules[i] = ctx
     for mod in modules:  # after project.add: scanning uses the full registry
         scan_module(mod, project)
 

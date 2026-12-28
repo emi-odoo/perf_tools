@@ -227,18 +227,23 @@ $ perf-lint score sale.order.write --fields state --json | jq '.["sale.order.wri
 |--------------------|------------|------|
 | nothing changed: any method, `--fields` or format | nothing | 0.4 s |
 | you edited a method of your addon | your addon | 1.2 s |
-| you changed fields or `_inherit`, or a dependency | everything | 4 s |
+| you changed fields or `_inherit` | your addon, and the files using these fields | 1-2 s |
+| you changed a dependency | your addon and that dependency | 1-2 s |
+| another project | its addon, and the dependencies never seen before | 1 s if none |
+| first run ever | everything | 4 s |
 
 - It goes by the content of the files, perf-lint included, so a score is never
   out of date and there is nothing to clear.
+- Each dependency is kept on its own, so projects share those with the same
+  code, even from different Odoo folders.
 - Changing `--select`, `--ignore` or `--exclude` counts as editing your addon.
   So does going from `score model.method` to `score my_addon/` the first time.
-- In CI, keep the folder between runs, with the checkout at the same path.
-  Only restore it from a source you trust: loading it can run code (it is a
-  Python pickle).
-- The 400 most recently used files are kept, about 1 MB each for an addon like
-  `sale`. Each version of the code you score adds one.
-- When a file cannot be parsed nothing is kept, so every run reports it.
+- In CI, keep the folder between runs. Only restore it from a source you trust:
+  loading it can run code (it is a Python pickle).
+- The 400 most recently used files are kept. Each version of the code you score
+  adds one, about 1 MB for an addon like `sale`. Each version of a dependency
+  adds one too: about 2 MB for all those of `sale` together.
+- When a file cannot be parsed its addon is not kept, so every run reports it.
 - Plain linting is not cached.
 
 ### Explaining one entry point

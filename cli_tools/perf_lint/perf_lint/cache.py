@@ -1,13 +1,16 @@
 """What `perf-lint score` keeps between runs, in ~/.cache/perf-lint.
 
 - The graph of the calls, for the same code: any method is scored from it.
-- The dependencies, parsed and scanned, for when only the linted code changed.
+- Each dependency, parsed and scanned, for any project that has it, wherever
+  it is on the disk. What its code means depends on the fields of the other
+  addons: ModuleCtx.looked_up has those it used, compared by analyze().
 
 Keys cover the content of the files, perf_lint's own included, so nothing is
 ever out of date. Contents, not dates: a CI checkout has new ones."""
 from __future__ import annotations
 
 import ast
+import functools
 import glob
 import hashlib
 import os
@@ -29,35 +32,58 @@ def graph(paths: list[str], excludes: list[str], cfg: Config,
           context_dirs: list[str], plugins: list[str]) -> FlowGraph:
     linted = list(iter_py_files(paths, excludes))
     seen = set(linted)
-    context = [p for p in iter_py_files(context_dirs, excludes)
-               if p not in seen]
+    addons: dict[str, list[str]] = {}
+    for path in iter_py_files(context_dirs, excludes):
+        if path not in seen:
+            addons.setdefault(next(
+                (d for d in context_dirs
+                 if path.startswith(os.path.join(d, ""))), path),
+                []).append(path)
+    keys = {addon: _digest(files, addon) for addon, files in addons.items()}
     data = iter_files(paths, excludes, (".xml", ".csv"))
-    key = _digest([*linted, *context, *data, *plugins],
-                  paths, cfg.select, cfg.ignore)
+    key = _digest([*linted, *data, *plugins], "",
+                  paths, cfg.select, cfg.ignore, keys)
     result: FlowGraph | None = _load(key)
     if result:
         return result
-    context_key = _digest(context)
+    saved: dict[str, ModuleCtx] = {}
+    if not plugins:  # one may look at the code itself, which is not kept
+        for addon in addons:
+            for mod in _load(keys[addon]) or ():
+                _move(mod, addon + mod.path)
+                saved[mod.path] = mod
     project, findings, _n = analyze(
-        paths, excludes, cfg, context_dirs=context_dirs,
-        # a plugin may look at the code of the dependencies, not kept
-        saved_context=None if plugins else _load(context_key))
-    modules = [m for m in project.modules if m.is_context]
-    reused = all(m.scanned for m in modules)
+        paths, excludes, cfg, context_dirs=context_dirs, saved=saved)
     result = FlowGraph(project, findings)
     _prune(project)
     # a file that cannot be parsed must be reported by the next run too
-    keep = not project.errors and not project.context_errors
-    if keep and not reused:
-        _save(context_key, (project.signature(), modules))
+    broken = {*project.errors, *project.context_errors}
+    context = {m.path: m for m in project.modules if m.is_context}
+    for addon, files in addons.items():
+        modules = [context[path] for path in files if path in context]
+        if broken.isdisjoint(files) \
+                and any(m is not saved.get(m.path) for m in modules):
+            for mod in modules:
+                _move(mod, mod.path[len(addon):])
+            _save(keys[addon], modules)
+            for mod in modules:
+                _move(mod, addon + mod.path)
     for mod in project.modules:  # the graph has what it needs from them
         mod.models, mod.other_classes, mod.functions = [], [], []
         mod.calls, mod.accesses, mod.query_events = [], [], []
-        mod.loop_depth = {}
+        mod.loop_depth, mod.looked_up = {}, {}
     project.modules, project.data_files = [], []
-    if keep:
+    if not broken:
         _save(key, result)
     return result
+
+
+def _move(mod: ModuleCtx, path: str) -> None:
+    for call in mod.calls:  # self.method() in a controller: "path:Class"
+        if call.model and call.klass and not call.klass.is_model \
+                and call.model == call.klass.owner(mod.path):
+            call.model = call.klass.owner(path)
+    mod.path = path
 
 
 def _prune(project: Project) -> None:
@@ -91,17 +117,27 @@ def _prune(project: Project) -> None:
             setattr(mod, name, [])
 
 
-def _digest(files: Iterable[str], *options: Any) -> str:
-    total = hashlib.sha256(repr((sys.version_info[:2], options)).encode())
-    own = glob.glob(os.path.join(os.path.dirname(__file__), "**", "*.py"),
-                    recursive=True)
-    for path in [*sorted(own), *files]:
+@functools.cache
+def _own_code() -> str:
+    folder = os.path.dirname(__file__)
+    return _hash(sorted(glob.glob(os.path.join(folder, "**", "*.py"),
+                                  recursive=True)), folder)
+
+
+def _digest(files: Iterable[str], folder: str, *options: Any) -> str:
+    """`folder` is left out of the paths: it may be anywhere."""
+    return _hash(files, folder, sys.version_info[:2], _own_code(), options)
+
+
+def _hash(files: Iterable[str], folder: str, *options: Any) -> str:
+    total = hashlib.sha256(repr(options).encode())
+    for path in files:
         try:
             with open(path, "rb") as fh:
                 content = hashlib.sha256(fh.read()).digest()
         except OSError:  # a broken link: skipped by the analysis too
             content = b""
-        total.update(os.fsencode(path) + b"\0" + content)
+        total.update(os.fsencode(path[len(folder):]) + b"\0" + content)
     return total.hexdigest()
 
 

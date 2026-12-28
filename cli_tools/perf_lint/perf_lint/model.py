@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 from dataclasses import dataclass, field as dc_field
 from typing import Any
 
 #: a pre-collected AST shape: (node, enclosing class, enclosing method)
 ShapeHit = tuple[ast.expr, "ModelClass | None", "MethodInfo | None"]
+#: (type of a field or None, its comodel, has its model _inherits parents?)
+FieldInfo = tuple["str | None", "str | None", bool]
 
 
 @dataclass
@@ -154,6 +155,9 @@ class ModuleCtx:
     #: but is never scanned and never anchors a finding
     is_context: bool = False
     scanned: bool = False
+    #: all that scanning it took from the other files, see cache.py
+    looked_up: dict[tuple[str | None, str], FieldInfo] = dc_field(
+        default_factory=dict)
     models: list[ModelClass] = dc_field(default_factory=list)
     #: controllers and other top-level classes: only their methods are parsed
     other_classes: list[ModelClass] = dc_field(default_factory=list)
@@ -257,15 +261,6 @@ class Project:
             if klass.parent_store:
                 self.parent_store.add(klass.model)
 
-    def signature(self) -> str:
-        """Changes with anything scan_module() reads from the project."""
-        return hashlib.sha256(repr([
-            (model, self.parents[model], sorted(self.delegates[model].items()),
-             sorted((f.name, f.ftype, f.comodel or "")
-                    for f in fields.values()))
-            for model, fields in sorted(self.registry.items())
-        ]).encode()).hexdigest()
-
     def fields_of(self, model: str) -> dict[str, FieldDecl]:
         """The fields of a model, those of its mixins included."""
         if model not in self._fields:
@@ -299,3 +294,9 @@ class Project:
     def field(self, model: str | None, name: str) -> FieldDecl | None:
         owner = self.owner(model, name)
         return self.fields_of(owner).get(name) if owner else None
+
+    def field_info(self, model: str | None, name: str) -> FieldInfo:
+        fdecl = self.field(model, name)
+        return (fdecl.ftype if fdecl else None,
+                fdecl.comodel if fdecl else None,
+                bool(self.delegates.get(model or "")))
