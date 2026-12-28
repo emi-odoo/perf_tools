@@ -500,6 +500,26 @@ class IndexCheckTests(unittest.TestCase):
         """)
         self.assertEqual(codes(findings), [])
 
+    def test_sql_view_cannot_be_indexed(self):
+        source = """
+            from odoo import fields, models
+
+
+            class Report(models.Model):
+                _name = "my.report"
+                _auto = {}
+                _order = "ref"
+
+                ref = fields.Char()
+                code = fields.Char()
+
+                def find(self):
+                    return self.search([("code", "=", "a")], limit=1)
+        """
+        for auto, expected in ("False", []), ("True", ["SD302", "SD305"]):
+            findings, _ = lint_sources({"report.py": source.format(auto)})
+            self.assertEqual(sorted(codes(findings)), expected)
+
     def test_sd305_order_on_unindexed_field(self):
         findings, _ = lint_sources({"order.py": """
             from odoo import fields, models

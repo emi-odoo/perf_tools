@@ -96,7 +96,7 @@ def parse_class(node: ast.ClassDef) -> ModelClass:
     fields: dict[str, FieldDecl] = {}
     methods: dict[str, MethodInfo] = {}
     indexes: set[tuple[str, ...]] = set()
-    parent_store = False
+    parent_store = is_view = False
     for stmt in node.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
                 and isinstance(stmt.targets[0], ast.Name):
@@ -106,6 +106,9 @@ def parse_class(node: ast.ClassDef) -> ModelClass:
             elif tname == "_parent_store":
                 parent_store = isinstance(stmt.value, ast.Constant) \
                     and stmt.value.value is True
+            elif tname == "_auto":
+                is_view = isinstance(stmt.value, ast.Constant) \
+                    and stmt.value.value is False
             elif tname == "_sql_constraints":
                 indexes |= parse_sql_constraints(stmt.value)
             elif tname == "_order":
@@ -147,7 +150,8 @@ def parse_class(node: ast.ClassDef) -> ModelClass:
     return ModelClass(node, node.name, name or inherit, fields, methods,
                       {columns[0] for columns in indexes}, order, order_node, inherits, delegates,
                       "AbstractModel" in bases, "TransientModel" in bases,
-                      is_model, name is not None, parent_store, indexes)
+                      is_model, name is not None, parent_store, indexes,
+                      is_view)
 
 
 def analyze_file(path: str, errors: list[str]) -> ModuleCtx | None:
