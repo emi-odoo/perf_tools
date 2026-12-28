@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 from dataclasses import dataclass, field as dc_field
 from typing import Any
 
@@ -152,6 +153,7 @@ class ModuleCtx:
     #: registry-only module from --addons-path: feeds field/model resolution
     #: but is never scanned and never anchors a finding
     is_context: bool = False
+    scanned: bool = False
     models: list[ModelClass] = dc_field(default_factory=list)
     #: controllers and other top-level classes: only their methods are parsed
     other_classes: list[ModelClass] = dc_field(default_factory=list)
@@ -224,6 +226,8 @@ class Project:
         self.parent_store: set[str] = set()
         #: linted paths that are missing or cannot be parsed
         self.errors: list[str] = []
+        #: same, among the dependencies
+        self.context_errors: list[str] = []
         self._fields: dict[str, dict[str, FieldDecl]] = {}
 
     def add(self, mod: ModuleCtx) -> None:
@@ -252,6 +256,15 @@ class Project:
                 self.declared.add(klass.model)
             if klass.parent_store:
                 self.parent_store.add(klass.model)
+
+    def signature(self) -> str:
+        """Changes with anything scan_module() reads from the project."""
+        return hashlib.sha256(repr([
+            (model, self.parents[model], sorted(self.delegates[model].items()),
+             sorted((f.name, f.ftype, f.comodel or "")
+                    for f in fields.values()))
+            for model, fields in sorted(self.registry.items())
+        ]).encode()).hexdigest()
 
     def fields_of(self, model: str) -> dict[str, FieldDecl]:
         """The fields of a model, those of its mixins included."""

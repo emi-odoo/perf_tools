@@ -160,7 +160,8 @@ Sampled on Odoo Community 19.0; not every hit was read.
 
 ```bash
 perf-lint score my_addon/                       # the 20 most expensive methods
-perf-lint score my_addon/ --top 0 --format json # all of them
+perf-lint score my_addon/ --top 0 --format json # all of them, with the details
+perf-lint score my_addon/ --json                # all of them, only the scores
 perf-lint score my_addon/ --addons-path ~/odoo/addons,~/enterprise
                                                 # follow calls into core too
 ```
@@ -193,6 +194,51 @@ finding adds 1 (info), 3 (warning) or 10 (error).
 It is a ranking, not a query count: branches are ignored, and computes or
 constraints triggered by the ORM are not followed (see below for those). A
 folder named `score` must be linted as `./score`.
+
+### Scores for scripts and CI
+
+`--json` prints one integer per method and nothing else on stdout, always in
+the same shape:
+
+```bash
+$ perf-lint score sale.order.write,sale.order.action_confirm --json
+{
+  "sale.order.write": 364,
+  "sale.order.action_confirm": 4367
+}
+$ perf-lint score sale.order.write --fields state --json | jq '.["sale.order.write"]'
+218
+```
+
+- `write` and `web_save` without `--fields` give the score of their most
+  expensive field.
+- Without a method, all of those with a cost are listed, unless `--top` is
+  given.
+- An unknown method exits with code 2 and prints nothing on stdout. The score
+  itself never changes the exit code: the threshold is up to your script.
+- `--format json` has the queries behind each score.
+
+### Cache
+
+`perf-lint score` keeps its work in `~/.cache/perf-lint` (or
+`$XDG_CACHE_HOME/perf-lint`). For `sale` and its dependencies on Odoo 19:
+
+| Since the last run | Read again | Time |
+|--------------------|------------|------|
+| nothing changed: any method, `--fields` or format | nothing | 0.4 s |
+| you edited a method of your addon | your addon | 1.2 s |
+| you changed fields or `_inherit`, or a dependency | everything | 4 s |
+
+- It goes by the content of the files, perf-lint included, so a score is never
+  out of date and there is nothing to clear.
+- Changing `--select`, `--ignore` or `--exclude` counts as editing your addon.
+  So does going from `score model.method` to `score my_addon/` the first time.
+- In CI, keep the folder between runs, with the checkout at the same path.
+  Only restore it from a source you trust: loading it can run code (it is a
+  Python pickle).
+- The 20 most recently used files are kept, up to about 200 MB.
+- When a file cannot be parsed nothing is kept, so every run reports it.
+- Plain linting is not cached.
 
 ### Explaining one entry point
 
@@ -448,6 +494,7 @@ perf_lint/
 ├── datafiles.py    # XML/CSV with line numbers
 ├── score.py        # `perf-lint score`: call graph, cost compounded by loops
 ├── flow.py         # `perf-lint score model.method`: what the ORM triggers
+├── cache.py        # what `score` keeps between runs
 ├── output.py       # text/json rendering, --list-checks, --explain
 └── checks/
     ├── loops.py    # SD101-110

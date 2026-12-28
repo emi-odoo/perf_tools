@@ -8,7 +8,11 @@ import re
 import sys
 from typing import Any
 
-from .context import declared_addons_paths, index_addons, target_addon_dirs
+from . import cache
+from .context import (
+    context_addon_dirs, declared_addons_paths, index_addons,
+    target_addon_dirs,
+)
 from .constants import SEVERITIES, SEV_RANK
 from .flow import WRITES, FlowGraph, UnknownTarget
 from .output import (
@@ -85,33 +89,16 @@ def _context(args: argparse.Namespace) -> list[str]:
             for p in chunk.split(",") if p.strip()]
 
 
-def _score_targets(targets: list[str], args: argparse.Namespace,
-                   graph: FlowGraph) -> int:
-    fields = [f.strip() for f in (args.fields or "").split(",")
-              if f.strip()] or None
+def _score_targets(targets: list[str], fields: list[str] | None,
+                   graph: FlowGraph) -> dict[str, Any]:
+    """{model.method: a flow, or the ranking of its fields}"""
     split = {t: t.rpartition(".")[::2] for t in targets}
-    try:
-        for model, method in split.values():
-            graph.check_target(model, method, fields)
-    except UnknownTarget as exc:
-        print(f"perf_lint: {exc}", file=sys.stderr)
-        return 2
-    top = args.top or None
-    results: dict[str, Any] = {
-        target: graph.rank_fields(model, method)
-        if method in WRITES and method != "create" and not fields
-        else graph.explain(model, method, fields)
-        for target, (model, method) in split.items()}
-    if args.format == "json":
-        shown = {target: result[:top] if isinstance(result, list) else result
-                 for target, result in results.items()}
-        # one method: its result alone
-        print(json.dumps(shown if len(shown) > 1 else shown[targets[0]],
-                         indent=2))
-    else:
-        render_targets(results, top,
-                       sys.stdout.isatty() and not args.no_color)
-    return 0
+    for model, method in split.values():
+        graph.check_target(model, method, fields)
+    return {target: graph.rank_fields(model, method)
+            if method in WRITES and method != "create" and not fields
+            else graph.explain(model, method, fields)
+            for target, (model, method) in split.items()}
 
 
 def _pop_targets(paths: list[str]) -> list[str]:
@@ -147,8 +134,12 @@ def score_main(argv: list[str]) -> int:
                     "the paths, explain those, ORM side effects included. "
                     "Skips */tests/* unless --exclude is given.")
     _add_common(parser)
-    parser.add_argument("--top", type=int, default=20, metavar="N",
-                        help="methods to show, 0 for all (default: 20)")
+    parser.add_argument("--top", type=int, metavar="N",
+                        help="methods to show, 0 for all (default: 20, or "
+                             "all with --json)")
+    parser.add_argument("--json", dest="format", action="store_const",
+                        const="scores", help="only the scores, as "
+                        '{"model.method": integer}')
     parser.add_argument("--fields", metavar="NAMES",
                         help="with model.method: comma-separated fields read "
                              "or written")
@@ -165,19 +156,45 @@ def score_main(argv: list[str]) -> int:
     args.paths = _named_addons(args.paths, context, parser)
     if targets:  # from my_addon/models, the rest of my_addon counts too
         args.paths = sorted(target_addon_dirs(args.paths)) or args.paths
-    project, findings, _n = analyze(
-        args.paths, args.exclude or SCORE_EXCLUDES, _config(args), context,
-        auto_install=True)
-    if targets:
-        return _score_targets(targets, args, FlowGraph(project, findings))
-    scores = score_methods(project, findings)
-    shown = scores[:args.top or None]
-    if args.format == "json":
-        print(json.dumps(shown, indent=2))
-    else:
-        render_scores(shown, len(scores),
-                      sys.stdout.isatty() and not args.no_color)
+    fields = [f.strip() for f in (args.fields or "").split(",")
+              if f.strip()] or None
+    excludes = args.exclude or SCORE_EXCLUDES
+    cfg = _config(args)
+    context_dirs = context_addon_dirs(args.paths, context, auto_install=True) \
+        if context else []
+    graph = cache.graph(args.paths, excludes, cfg, context_dirs, args.plugin)
+    try:
+        results = _score_targets(targets, fields, graph) \
+            if targets else {"": score_methods(graph)}
+    except UnknownTarget as exc:
+        print(f"perf_lint: {exc}", file=sys.stderr)
+        return 2
+    _print_scores(results, args)
     return 0
+
+
+def _print_scores(results: dict[str, Any], args: argparse.Namespace) -> None:
+    top = 20 if args.top is None else args.top or None
+    color = sys.stdout.isatty() and not args.no_color
+    ranking = results.get("")  # no method given
+    if args.format == "scores":
+        # write() without --fields: its most expensive field
+        scores = {s["method"]: s["score"] for s in ranking[:args.top or None]} \
+            if ranking is not None else {
+                target: max((row["score"] for row in result), default=0)
+                if isinstance(result, list) else result["score"]
+                for target, result in results.items()}
+        print(json.dumps(scores, indent=2))
+    elif args.format == "json":
+        shown = {target: result[:top] if isinstance(result, list) else result
+                 for target, result in results.items()}
+        # a single result: alone
+        print(json.dumps(shown if len(shown) > 1 else [*shown.values()][0],
+                         indent=2))
+    elif ranking is not None:
+        render_scores(ranking[:top], len(ranking), color)
+    else:
+        render_targets(results, top, color)
 
 
 def main(argv: list[str] | None = None) -> int:

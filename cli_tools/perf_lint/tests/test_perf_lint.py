@@ -22,6 +22,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from perf_lint import Config, lint  # noqa: E402
 from perf_lint.cli import main  # noqa: E402
+from perf_lint.parsing import analyze_file  # noqa: E402
+
+# not the cache of whoever runs the tests
+_CACHE = tempfile.TemporaryDirectory()
+os.environ["XDG_CACHE_HOME"] = _CACHE.name
 
 HEADER = "from odoo import api, fields, models\n\n\n"
 
@@ -2713,6 +2718,139 @@ class FlowScoreTests(unittest.TestCase):
             self.assertEqual({t: f["score"] for t, f in flows.items()},
                              {"my.order.run": 10, "my.order._find": 1})
         self.flow("my.order.run,my.order.nope", self.TWO, code=2)
+
+    def test_json_scores(self):
+        def scores(*args):
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["score", *args, tmp, "--json"]), 0)
+            return json.loads(out.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(tmp, "models.py", HEADER + (
+                "class Order(models.Model):\n"
+                '    _name = "my.order"\n'
+                + textwrap.indent(textwrap.dedent(self.TWO), "    ")
+            ).replace("QUERY", self.QUERY) + "".join(
+                f"\n    def m{i}(self):\n        self._find()\n"
+                for i in range(25)))
+            self.assertEqual(scores("my.order.run"), {"my.order.run": 10})
+            # without --fields, the most expensive one
+            self.assertEqual(scores("my.order.run,my.order.write"),
+                             {"my.order.run": 10, "my.order.write": 2})
+            self.assertEqual(len(scores()), 28)  # not cut at 20
+            self.assertEqual(scores("--top", "1"), {"my.order.run": 10})
+
+    def test_cache(self):
+        def score(*args):
+            """(output, the files parsed)"""
+            parsed = []
+
+            def spy(path, errors):
+                parsed.append(os.path.relpath(path, tmp))
+                return analyze_file(path, errors)
+
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    unittest.mock.patch("perf_lint.runner.analyze_file", spy):
+                self.assertEqual(main([
+                    "score", *args, app, "--addons-path", tmp, "--json"]), 0)
+            return json.loads(out.getvalue()), sorted(
+                p for p in parsed if "manifest" not in p)
+
+        def write(name, body, model="my.order"):
+            AddonsPathTests._write(tmp, name, HEADER + (
+                "class Order(models.Model):\n"
+                f'    _name = "{model}"\n'
+                + textwrap.indent(textwrap.dedent(body), "    ")
+            ).replace("QUERY", self.QUERY))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, "app")
+            for addon, depends in (("app", ["lib"]), ("lib", [])):
+                os.mkdir(os.path.join(tmp, addon))
+                AddonsPathTests._write(
+                    tmp, f"{addon}/__manifest__.py", repr({"depends": depends}))
+            lib = """
+                def run(self):
+                    self.line_id.compute_it()
+
+                def other(self):
+                    QUERY
+            """
+            line = """
+                def compute_it(self):
+                    QUERY
+                    QUERY
+            """
+            field = "line_id = fields.Many2one(%r)\n"
+            write("lib/order.py", lib)
+            write("lib/line.py", line, "my.line")
+            write("lib/big.py", line.replace("QUERY\n", "QUERY\n" + " " * 20
+                                             + "QUERY\n", 1), "my.big")
+            write("app/order.py", field % "my.line")
+            every = ["app/order.py", "lib/big.py", "lib/line.py",
+                     "lib/order.py"]
+            self.assertEqual(score("my.order.run"), ({"my.order.run": 2}, every))
+            # another method, fields or the ranking: nothing to parse
+            self.assertEqual(score("my.order.other"),
+                             ({"my.order.other": 1}, []))
+            self.assertEqual(
+                score("my.order.read", "--fields", "line_id")[1], [])
+            self.assertEqual(score()[1], [])
+            for name in every:
+                os.utime(os.path.join(tmp, name), (1, 1))
+            self.assertEqual(score("my.order.run")[1], [], "only dates differ")
+            self.assertEqual(score("my.order.run", "--ignore", "SD1")[1],
+                             ["app/order.py"])
+
+            # the linted addon: its dependencies are not parsed again
+            write("app/order.py", field % "my.line" + textwrap.dedent("""
+                def run(self):
+                    QUERY
+                    return super().run()
+            """))
+            self.assertEqual(score("my.order.run"),
+                             ({"my.order.run": 3}, ["app/order.py"]))
+            # unless their code now means something else
+            write("app/order.py", field % "my.big")
+            self.assertEqual(score("my.order.run")[0], {"my.order.run": 3})
+            write("lib/order.py", lib.replace("QUERY", "QUERY; QUERY"))
+            self.assertEqual(score("my.order.other"),
+                             ({"my.order.other": 2}, every))
+
+            write("lib/broken.py", "(")  # reported by every run
+            for _run in range(2):
+                self.assertIn("lib/broken.py", score("my.order.run")[1])
+
+    def test_damaged_cache(self):
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(
+                os.environ, XDG_CACHE_HOME=tmp), \
+                unittest.mock.patch("perf_lint.cache.MAX_FILES", 3):
+            AddonsPathTests._write(tmp, "models.py", HEADER + (
+                "class Order(models.Model):\n"
+                '    _name = "my.order"\n'
+                f"    def run(self):\n        {self.QUERY}\n"))
+            folder = os.path.join(tmp, "perf-lint")
+            for _run in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as out, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(main([
+                        "score", "my.order.run", "--json",
+                        os.path.join(tmp, "models.py")]), 0)
+                self.assertEqual(json.loads(out.getvalue()),
+                                 {"my.order.run": 1})
+                self.assertTrue(os.listdir(folder))
+                for name in [*os.listdir(folder), "a", "b", "c", "d"]:
+                    AddonsPathTests._write(folder, name, "not a pickle")
+            self.assertEqual(self.flow("my.order.run", self.TWO)["score"], 10)
+            self.assertEqual(len(os.listdir(folder)), 3)
+
+    def test_unusable_cache(self):
+        with tempfile.NamedTemporaryFile() as file, unittest.mock.patch.dict(
+                os.environ, XDG_CACHE_HOME=file.name):
+            flow = self.flow("my.order.run", self.TWO)
+        self.assertEqual(flow["score"], 10)
 
     def test_text_output(self):
         with tempfile.TemporaryDirectory() as tmp:

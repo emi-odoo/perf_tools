@@ -131,7 +131,8 @@ class DataChecker(Checker):
     def _slow_computes(project: Project) -> dict[tuple[str, str], int]:
         """(model, compute method) -> line of a query run once per record."""
         return {(ev.klass.model, ev.method.name): ev.node.lineno
-                for mod in project.modules for ev in mod.query_events
+                for mod in project.modules if not mod.is_context
+                for ev in mod.query_events
                 if ev.in_loop and ev.kind == "read" and ev.klass
                 and ev.klass.model and ev.method and ev.method.is_compute}
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from dataclasses import dataclass, field as dc_field
-from typing import Any
+from typing import Any, Callable, Sequence
 
 from .constants import QUERY_METHODS
 from .model import Finding, MethodInfo, ModelClass, ModuleCtx, Project
@@ -70,8 +70,9 @@ class CallGraph:
         self.by_name: dict[str, set[Key]] = defaultdict(set)
         self.by_owner: dict[str, set[Key]] = defaultdict(set)
         for mod in project.modules:
-            if mod.is_context:  # lint() leaves these unscanned
+            if mod.is_context and not mod.scanned:  # lint() doesn't do it
                 scan_module(mod, project)
+                mod.scanned = True
             for klass in mod.models + mod.other_classes:
                 for method in klass.methods.values():
                     key = _key(mod, klass, method)
@@ -151,14 +152,14 @@ class CallGraph:
         return {key for p in self.parents.get(model, ()) if p not in seen
                 for key in self._lookup(p, name, seen | {model})}
 
-    def _edges(self, key: Key) -> list[tuple[Key, int | None]]:
-        """(method, loops around the call); None: runs once for the whole
-        batch, whatever the loops."""
-        return list(self.units[key].calls)
-
-    def reach(self, seeds: dict[Key, tuple[int, str]]) -> dict[Key, Reached]:
+    def reach(self, seeds: dict[Key, tuple[int, str]],
+              edges: Callable[[Key], Sequence[tuple[Key, int | None]]],
+              ) -> dict[Key, Reached]:
         """Everything the seeds call, {method: (loops, why)}, each method by
-        its shortest call chain."""
+        its shortest call chain.
+
+        edges: (method, loops around the call); None: runs once for the whole
+        batch, whatever the loops."""
         reached = {key: Reached(nesting, None, group)
                    for key, (nesting, group) in seeds.items()}
         frontier = list(seeds)
@@ -166,7 +167,7 @@ class CallGraph:
             found: dict[Key, Reached] = {}
             for caller in frontier:
                 outer = reached[caller]
-                for callee, nesting in self._edges(caller):
+                for callee, nesting in edges(caller):
                     total = 0 if nesting is None else outer.nesting + nesting
                     if callee not in reached and (
                             callee not in found
@@ -177,7 +178,8 @@ class CallGraph:
         return reached
 
     def score(self, root: Key) -> dict[str, Any]:
-        reached = self.reach({root: (0, "")})
+        reached = self.reach({root: (0, "")},
+                             lambda key: self.units[key].calls)
         contributors = []
         own = 0
         for key, where in reached.items():
@@ -216,10 +218,8 @@ def display_name(key: Key) -> str:
     return f"{owner.rpartition(':')[2]}.{name}"  # drops a controller's path
 
 
-def score_methods(project: Project,
-                  findings: list[Finding]) -> list[dict[str, Any]]:
+def score_methods(graph: CallGraph) -> list[dict[str, Any]]:
     """Every linted method with a non-zero score, most expensive first."""
-    graph = CallGraph(project, findings)
     scores = [graph.score(key) for key, unit in list(graph.units.items())
               if any(not mod.is_context for mod, _m in unit.sites)]
     return sorted((s for s in scores if s["score"]),

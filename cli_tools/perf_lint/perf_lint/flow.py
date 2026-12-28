@@ -246,7 +246,7 @@ class FlowGraph(CallGraph):
 
     def _edges(self, key: Key) -> list[tuple[Key, int | None]]:
         if key not in self._edge_cache:
-            edges = super()._edges(key)
+            edges: list[tuple[Key, int | None]] = [*self.units[key].calls]
             for access in self.accesses.get(key, ()):
                 located = self._locate(access.model, access.name)[-1]
                 if located is None:
@@ -444,7 +444,7 @@ class _Flow:
 
     def result(self, method: str, fields: list[str] | None) -> dict[str, Any]:
         graph = self.graph
-        reached = graph.reach(self.seeds)
+        reached = graph.reach(self.seeds, graph._edges)
         groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for key, where in reached.items():
             for cost in graph.units[key].costs:
