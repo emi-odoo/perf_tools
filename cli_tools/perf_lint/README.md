@@ -386,7 +386,9 @@ $ perf-lint score my.order.close --json | jq '.["my.order.close"].score'
 - Old versions of a dependency stay, as another project may use them. To free
   the space, delete the folder, or only the old files:
   `find ~/.cache/perf-lint -type f -mtime +90 -delete`.
-- When a file cannot be parsed its addon is not kept, so every run reports it.
+- When a Python file cannot be parsed its addon is not kept, so every run
+  reports it. XML and CSV files are not read, except for `--plugin`: they don't
+  change a score.
 - Plain linting is not cached.
 
 ### Explaining one entry point

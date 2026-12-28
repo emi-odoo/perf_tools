@@ -3159,6 +3159,10 @@ class FlowScoreTests(unittest.TestCase):
             self.assertEqual(score("my.order.other"),
                              ({"my.order.other": 2}, every))
 
+            # no score depends on the data files, not even on a broken one
+            AddonsPathTests._write(tmp, "app/empty.xml", "")
+            self.assertEqual(score("my.order.other")[1], [])
+
             write("lib/broken.py", "(")  # reported by every run
             for _run in range(2):
                 self.assertIn("lib/broken.py", score("my.order.run")[1])

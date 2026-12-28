@@ -25,11 +25,13 @@ from typing import Any, Iterable
 
 from .flow import FlowGraph
 from .model import ModuleCtx, Project
-from .runner import Config, analyze, iter_files, iter_py_files
+from .runner import DATA_CODES, Config, analyze, iter_files, iter_py_files
 
 
 def graph(paths: list[str], excludes: list[str], cfg: Config,
           context_dirs: list[str], plugins: list[str]) -> FlowGraph:
+    if not plugins:  # their checks may use the XML and CSV files, no score does
+        cfg = Config(cfg.select, [*cfg.ignore, *DATA_CODES])
     linted = list(iter_py_files(paths, excludes))
     seen = set(linted)
     addons: dict[str, list[str]] = {}
@@ -40,7 +42,7 @@ def graph(paths: list[str], excludes: list[str], cfg: Config,
                  if path.startswith(os.path.join(d, ""))), path),
                 []).append(path)
     keys = {addon: _hash(files, addon) for addon, files in addons.items()}
-    data = iter_files(paths, excludes, (".xml", ".csv"))
+    data = iter_files(paths, excludes, (".xml", ".csv")) if plugins else ()
     options = cfg.select, cfg.ignore, excludes, plugins
     same_addon = _hash([], "", [os.path.abspath(p) for p in paths], options)
     key = same_addon + "-" + _hash([*linted, *data, *plugins], "",
