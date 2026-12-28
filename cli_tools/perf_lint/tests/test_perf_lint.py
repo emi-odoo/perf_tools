@@ -2910,6 +2910,34 @@ class Portal(http.Controller):
                 for name in os.listdir(folder):
                     AddonsPathTests._write(folder, name, "not a pickle")
 
+    def test_cache_is_cleaned(self):
+        def score(addon, query, *args):
+            AddonsPathTests._write(tmp, f"{addon}/models.py", HEADER + (
+                "class Order(models.Model):\n"
+                '    _name = "my.order"\n'
+                f"    def run(self):\n        {query}\n"))
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["score", "my.order.run", *args,
+                                       os.path.join(tmp, addon)]), 0)
+            return set(os.listdir(folder))
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(
+                os.environ, XDG_CACHE_HOME=tmp):
+            folder = os.path.join(tmp, "perf-lint")
+            for addon in ("a", "b"):
+                os.mkdir(os.path.join(tmp, addon))
+            first = score("a", self.QUERY)
+            both = score("b", self.QUERY)
+            self.assertEqual((len(first), len(both)), (1, 2))
+            edited = score("a", "pass")
+            self.assertEqual(len(edited), 2)
+            self.assertEqual(edited & both, both - first)
+            self.assertEqual(len(score("a", "pass", "--ignore", "SD1")), 3)
+            with unittest.mock.patch("perf_lint.cache._version",
+                                     return_value="newer"):
+                self.assertEqual(len(score("a", "pass")), 1)
+
     def test_unusable_cache(self):
         with tempfile.NamedTemporaryFile() as file, unittest.mock.patch.dict(
                 os.environ, XDG_CACHE_HOME=file.name):

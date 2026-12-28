@@ -6,7 +6,10 @@
   addons: ModuleCtx.looked_up has those it used, compared by analyze().
 
 Keys cover the content of the files, perf_lint's own included, so nothing is
-ever out of date. Contents, not dates: a CI checkout has new ones."""
+ever out of date. Contents, not dates: a CI checkout has new ones.
+
+A new graph replaces the one of the same addon before it was edited, and all
+that another version of perf_lint or Python left."""
 from __future__ import annotations
 
 import ast
@@ -36,10 +39,12 @@ def graph(paths: list[str], excludes: list[str], cfg: Config,
                 (d for d in context_dirs
                  if path.startswith(os.path.join(d, ""))), path),
                 []).append(path)
-    keys = {addon: _digest(files, addon) for addon, files in addons.items()}
+    keys = {addon: _hash(files, addon) for addon, files in addons.items()}
     data = iter_files(paths, excludes, (".xml", ".csv"))
-    key = _digest([*linted, *data, *plugins], "",
-                  paths, cfg.select, cfg.ignore, keys)
+    options = cfg.select, cfg.ignore, excludes, plugins
+    same_addon = _hash([], "", [os.path.abspath(p) for p in paths], options)
+    key = same_addon + "-" + _hash([*linted, *data, *plugins], "",
+                                   paths, options, keys)
     result: FlowGraph | None = _load(key)
     if result:
         return result
@@ -72,6 +77,7 @@ def graph(paths: list[str], excludes: list[str], cfg: Config,
     project.modules, project.data_files = [], []
     if not broken:
         _save(key, result)
+        _clean(same_addon, key)
     return result
 
 
@@ -115,18 +121,15 @@ def _prune(project: Project) -> None:
 
 
 @functools.cache
-def _own_code() -> str:
+def _version() -> str:
     folder = os.path.dirname(__file__)
     return _hash(sorted(glob.glob(os.path.join(folder, "**", "*.py"),
-                                  recursive=True)), folder)
-
-
-def _digest(files: Iterable[str], folder: str, *options: Any) -> str:
-    """`folder` is left out of the paths: it may be anywhere."""
-    return _hash(files, folder, sys.version_info[:2], _own_code(), options)
+                                  recursive=True)), folder,
+                 sys.version_info[:2])
 
 
 def _hash(files: Iterable[str], folder: str, *options: Any) -> str:
+    """`folder` is left out of the paths: it may be anywhere."""
     total = hashlib.sha256(repr(options).encode())
     for path in files:
         try:
@@ -135,12 +138,12 @@ def _hash(files: Iterable[str], folder: str, *options: Any) -> str:
         except OSError:  # a broken link: skipped by the analysis too
             content = b""
         total.update(os.fsencode(path[len(folder):]) + b"\0" + content)
-    return total.hexdigest()
+    return total.hexdigest()[:32]
 
 
 def _path(key: str) -> str:
     root = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    return os.path.join(root, "perf-lint", key)
+    return os.path.join(root, "perf-lint", f"{_version()}-{key}")
 
 
 def _load(key: str) -> Any:
@@ -159,8 +162,21 @@ def _save(key: str, value: Any) -> None:
         # private: loading a pickle written by someone else runs their code
         os.makedirs(folder, mode=0o700, exist_ok=True)
         # renamed once complete: another run may be reading it
-        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as fh:
+        with tempfile.NamedTemporaryFile(
+                dir=folder, prefix=_version(), delete=False) as fh:
             fh.write(data)
         os.replace(fh.name, _path(key))
     except (OSError, RecursionError):
         pass  # read-only home, full disk, huge expression: only slower
+
+
+def _clean(same_addon: str, key: str) -> None:
+    folder, current = os.path.split(_path(key))
+    replaced = os.path.basename(_path(same_addon))
+    try:
+        for name in os.listdir(folder):
+            if not name.startswith(_version()) \
+                    or name.startswith(replaced) and name != current:
+                os.unlink(os.path.join(folder, name))
+    except OSError:
+        pass  # another run is cleaning too: the next one does the rest
