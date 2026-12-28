@@ -178,6 +178,9 @@ class ModuleCtx:
     #: (line, column) of an expression -> number of loops around it
     loop_depth: dict[tuple[int, int], int] = dc_field(default_factory=dict)
     query_events: list[QueryEvent] = dc_field(default_factory=list)
+    #: (first, last line) of the functions given to precommit.add() and the
+    #: like: linted, but not part of the score of the method around them
+    hooks: list[tuple[int, int]] = dc_field(default_factory=list)
     domain_terms: list[DomainTerm] = dc_field(default_factory=list)
     len_search: list[ShapeHit] = dc_field(default_factory=list)
     filtered_after_search: list[ShapeHit] = dc_field(default_factory=list)

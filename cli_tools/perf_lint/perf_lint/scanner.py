@@ -5,6 +5,7 @@ cross-file field registry (e.g. partner_id -> res.partner)."""
 from __future__ import annotations
 
 import ast
+import re
 
 from .astutils import const_str, is_cursor, is_env
 from .constants import (
@@ -20,6 +21,9 @@ from .model import (
 #: what a name/expression holds:
 #: ("model" | "record" | "search_result", model name when resolvable)
 Resolved = tuple[str, "str | None"]
+
+#: cr.postcommit.add(function), also used as a decorator
+HOOK_RE = re.compile(r"\b(pre|post)(commit|rollback)\.add$")
 
 
 def searchy_call(e: ast.AST, depth: int = 0) -> ast.Call | None:
@@ -75,8 +79,10 @@ class FuncScanner(ast.NodeVisitor):
         if klass and klass.is_model:
             self.symbols["self"] = ("model", klass.model)
         self.loops: list[ast.AST] = []
+        self.in_hook = False
         #: per-record lambda -> the recordset it runs over, when known
         self.lambda_loops: dict[ast.Lambda, Resolved | None] = {}
+        self.hook_lambdas: set[ast.AST] = set()
         #: name -> the browse(loop variable) call it was assigned from
         self.browsed: dict[str, ast.Call] = {}
         #: name -> the search() call it was assigned from (for limit= checks)
@@ -201,6 +207,26 @@ class FuncScanner(ast.NodeVisitor):
             self.visit(node.body)
             self.loops.pop()
             self.symbols = outer
+        elif node in self.hook_lambdas:
+            self._visit_hook(node)
+        else:
+            self.generic_visit(node)
+
+    # -- transaction hooks ----------------------------------------------------
+    def _visit_hook(self, node: ast.FunctionDef | ast.Lambda) -> None:
+        self.mod.hooks.append((node.lineno, node.end_lineno or 0))
+        outer, self.in_hook = self.in_hook, True
+        self.generic_visit(node)
+        self.in_hook = outer
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        if any(HOOK_RE.search(ast.unparse(d)) for d in node.decorator_list) \
+                or any(isinstance(arg, ast.Name) and arg.id == node.name
+                       for call in ast.walk(self.method.node)
+                       if isinstance(call, ast.Call)
+                       and HOOK_RE.search(ast.unparse(call.func))
+                       for arg in call.args):
+            self._visit_hook(node)
         else:
             self.generic_visit(node)
 
@@ -303,7 +329,7 @@ class FuncScanner(ast.NodeVisitor):
     def _add_access(self, model: str | None, name: str,
                     is_write: bool) -> None:
         ftype, _comodel, delegates = self._field(model, name)
-        if model and (ftype or delegates):
+        if model and (ftype or delegates) and not self.in_hook:
             self.mod.accesses.append(FieldAccess(
                 model, name, is_write, len(self.loops), self.klass,
                 self.method))
@@ -344,6 +370,11 @@ class FuncScanner(ast.NodeVisitor):
             for a in list(node.args) + [kw.value for kw in node.keywords]:
                 if isinstance(a, ast.Lambda):
                     self.lambda_loops[a] = self.resolve(func.value)
+
+        if isinstance(func, ast.Attribute) and func.attr == "add" \
+                and HOOK_RE.search(ast.unparse(func)):
+            self.hook_lambdas.update(
+                a for a in node.args if isinstance(a, ast.Lambda))
 
         if isinstance(func, ast.Name) and func.id == "len" and node.args:
             a = node.args[0]

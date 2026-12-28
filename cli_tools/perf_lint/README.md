@@ -295,6 +295,9 @@ How the score is counted:
 - Each method counts once, by its shortest call chain, up to 5 calls away.
 - Loops accepted with `# noqa`, `--ignore` or a chunked `create([...])` do
   not multiply, and `@ormcache` methods are not followed.
+- A function given to `precommit.add()`, `postcommit.add()` or the rollback
+  ones is not counted: it runs later, not where it is defined. It is still
+  linted.
 - `--select`, `--ignore`, `--exclude` and `--plugin` work as for linting.
   The exit code is always 0.
 - `*/tests/*` is skipped by default. `--exclude` replaces that default, so

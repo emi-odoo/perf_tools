@@ -85,6 +85,10 @@ def add_gains(costs: list[dict[str, Any]], score: int) -> None:
         cost["gain"] = percent(cost["cost"] - cost["after"], score)
 
 
+def _in_hook(mod: ModuleCtx, line: int) -> bool:
+    return any(start <= line <= end for start, end in mod.hooks)
+
+
 def _key(mod: ModuleCtx, klass: ModelClass | None,
          method: MethodInfo) -> Key:
     if klass is None:
@@ -131,7 +135,8 @@ class CallGraph:
         # the query of super().write() is that of the write() being overridden
         to_super = {id(call.node) for call in mod.calls if call.is_super}
         for ev in mod.query_events:
-            if ev.method is None or id(ev.node) in to_super:
+            if ev.method is None or id(ev.node) in to_super \
+                    or _in_hook(mod, ev.node.lineno):
                 continue
             pos = (ev.node.lineno, ev.node.col_offset)
             counts = not ev.batched and (mod.is_context or pos in solvability)
@@ -149,6 +154,8 @@ class CallGraph:
         for f in findings:
             if f.code.startswith("SD1") and (f.line, f.offset) in queries:
                 continue  # already counted, as a query inside a loop
+            if _in_hook(mod, f.line):
+                continue
             for start, end, key in spans:
                 if start <= f.line <= end:
                     self.units[key].costs.append(Cost(
@@ -160,6 +167,8 @@ class CallGraph:
     def _add_calls(self, mod: ModuleCtx) -> None:
         batched = {id(ev.node) for ev in mod.query_events if ev.batched}
         for call in mod.calls:
+            if _in_hook(mod, call.node.lineno):
+                continue
             caller = self.units[_key(mod, call.klass, call.method)]
             pos = (call.node.lineno, call.node.col_offset)
             nesting = 0 if id(call.node) in batched else mod.loop_depth[pos]
