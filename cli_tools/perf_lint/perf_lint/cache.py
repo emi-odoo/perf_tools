@@ -22,7 +22,7 @@ from .model import ModuleCtx, Project
 from .runner import Config, analyze, iter_files, iter_py_files
 
 #: about 1 MB each, for an addon like sale
-MAX_FILES = 200
+MAX_FILES = 400
 
 
 def graph(paths: list[str], excludes: list[str], cfg: Config,

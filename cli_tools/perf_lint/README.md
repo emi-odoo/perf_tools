@@ -236,7 +236,7 @@ $ perf-lint score sale.order.write --fields state --json | jq '.["sale.order.wri
 - In CI, keep the folder between runs, with the checkout at the same path.
   Only restore it from a source you trust: loading it can run code (it is a
   Python pickle).
-- The 200 most recently used files are kept, about 1 MB each for an addon like
+- The 400 most recently used files are kept, about 1 MB each for an addon like
   `sale`. Each version of the code you score adds one.
 - When a file cannot be parsed nothing is kept, so every run reports it.
 - Plain linting is not cached.
