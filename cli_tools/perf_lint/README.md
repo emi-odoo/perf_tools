@@ -541,7 +541,7 @@ version of any of them.
 | SD215 | cache-clear | info | `clear_cache()` outside of `create`/`write`/`unlink` |
 | SD216 | set-param | info | `set_param()` outside of `res.config.settings` and hooks |
 | SD217 | ormcache-on-recordset | warning | `@ormcache('self.ids')` and the like |
-| SD302 | unindexed-searched-field | warning | field used in a literal search domain but declared without `index=True` (cross-file; includes Many2one, which Odoo does not index by default; skips Selection/Boolean, company-dependent fields, non-stored compute/related, and columns served by a unique constraint or `models.Index`: the second column of one counts when the first is in the same domain) |
+| SD302 | unindexed-searched-field | warning | field used in a literal search domain but declared without `index=True` (cross-file; includes Many2one, which Odoo does not index by default; skips Selection/Boolean, company-dependent fields, non-stored compute/related, and columns served by a unique constraint or `models.Index`: the second column of one counts when the first is in the same domain; skips `_auto = False` models, SQL views) |
 | SD303 | ilike-domain | info | `like`/`ilike`/`=ilike` in domains (`=like` only with a literal leading `%`), unless the field has `index='trigram'` |
 | SD304 | dotted-domain-x2many | info | dotted domain path through a One2many/Many2many — nested sub-select over the whole relation |
 | SD305 | order-unindexed-field | warning | `_order` sorts on a field declared without `index=True` — every default list view pays a full sort (cross-file, same skip-list as SD302, plus Many2one) |

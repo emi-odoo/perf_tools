@@ -115,7 +115,8 @@ class IndexChecker(Checker):
                     continue
                 owner = project.owner(t.model, t.fname)  # through _inherits
                 if t.dotted or t.op not in INDEXABLE_OPS \
-                        or t.fname == "id" or (owner, t.fname) in seen:
+                        or t.fname == "id" or (owner, t.fname) in seen \
+                        or owner in project.views:
                     continue
                 f = project.field(t.model, t.fname)
                 if f is None or f.ftype in LOW_CARDINALITY \
@@ -150,7 +151,8 @@ class IndexChecker(Checker):
             if mod.is_context:
                 continue
             for klass in mod.models:
-                if not klass.order or klass.order_node is None:
+                if not klass.order or klass.order_node is None \
+                        or klass.model in project.views:
                     continue
                 for rank, part in enumerate(klass.order.split(",")):
                     tokens = part.split()

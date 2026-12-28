@@ -97,6 +97,7 @@ class ModelClass:
     parent_store: bool = False
     #: columns of models.Index, UniqueIndex and unique constraints
     indexes: set[tuple[str, ...]] = dc_field(default_factory=set)
+    is_view: bool = False  # _auto = False
 
     def owner(self, path: str) -> str:
         """What its methods belong to: the model, or this very class."""
@@ -235,6 +236,8 @@ class Project:
         #: models whose _name class was parsed, so whose options are known
         self.declared: set[str] = set()
         self.parent_store: set[str] = set()
+        #: models with _auto = False: SQL views, that cannot be indexed
+        self.views: set[str] = set()
         #: linted paths that are missing or cannot be parsed
         self.errors: list[str] = []
         #: same, among the dependencies
@@ -267,6 +270,8 @@ class Project:
                 self.declared.add(klass.model)
             if klass.parent_store:
                 self.parent_store.add(klass.model)
+            if klass.is_view:
+                self.views.add(klass.model)
 
     def fields_of(self, model: str) -> dict[str, FieldDecl]:
         """The fields of a model, those of its mixins included."""
