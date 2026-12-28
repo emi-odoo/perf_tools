@@ -1301,6 +1301,29 @@ class ScoreTests(unittest.TestCase):
                 assert main(["score", tmp, "--format", "json", *args]) == 0
         return {s["method"]: s for s in json.loads(out.getvalue())}
 
+    def test_tests_folder_skipped_unless_exclude_given(self):
+        src = HEADER + textwrap.dedent("""
+            class Order(models.Model):
+                _name = "my.order"
+
+                def load(self):
+                    return self.search([])
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            for folder in ("models", "tests"):
+                os.mkdir(os.path.join(tmp, folder))
+            AddonsPathTests._write(tmp, "models/order.py", src)
+            AddonsPathTests._write(
+                tmp, "tests/common.py", src.replace("my.order", "my.test"))
+            for args, expected in (
+                    ((), {"my.order.load"}),
+                    (("--exclude", "*/models/*"), {"my.test.load"})):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    main(["score", tmp, "--format", "json", *args])
+                self.assertEqual(
+                    {s["method"] for s in json.loads(out.getvalue())},
+                    expected)
+
     HELPER = """
         def _helper(self):
             return self.env["my.tag"].search([("a", "=", 1)])

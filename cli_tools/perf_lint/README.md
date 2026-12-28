@@ -187,6 +187,8 @@ finding adds 1 (info), 3 (warning) or 10 (error).
   not multiply, and `@ormcache` methods are not followed.
 - `--select`, `--ignore`, `--exclude` and `--plugin` work as for linting.
   The exit code is always 0.
+- `*/tests/*` is skipped by default. `--exclude` replaces that default, so
+  repeat it to keep it: `--exclude "*/tests/*" --exclude "*/migrations/*"`.
 
 It is a ranking, not a query count: branches are ignored, and computes or
 constraints triggered by the ORM are not followed (see below for those). A

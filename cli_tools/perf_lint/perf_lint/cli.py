@@ -21,6 +21,8 @@ from .score import score_methods
 
 #: a `model.method` argument of `score`
 TARGET_RE = re.compile(r"[a-z_]\w*(\.\w+)+")
+#: what `score` skips unless --exclude is given
+SCORE_EXCLUDES = ["*/tests/*"]
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
@@ -142,7 +144,8 @@ def score_main(argv: list[str]) -> int:
         description="Rank methods by their own cost plus that of the methods "
                     "they call, multiplied by 10 per loop crossed. With a "
                     "model.method (or several, comma-separated) before "
-                    "the paths, explain those, ORM side effects included.")
+                    "the paths, explain those, ORM side effects included. "
+                    "Skips */tests/* unless --exclude is given.")
     _add_common(parser)
     parser.add_argument("--top", type=int, default=20, metavar="N",
                         help="methods to show, 0 for all (default: 20)")
@@ -163,7 +166,8 @@ def score_main(argv: list[str]) -> int:
     if targets:  # from my_addon/models, the rest of my_addon counts too
         args.paths = sorted(target_addon_dirs(args.paths)) or args.paths
     project, findings, _n = analyze(
-        args.paths, args.exclude, _config(args), context, auto_install=True)
+        args.paths, args.exclude or SCORE_EXCLUDES, _config(args), context,
+        auto_install=True)
     if targets:
         return _score_targets(targets, args, FlowGraph(project, findings))
     scores = score_methods(project, findings)
