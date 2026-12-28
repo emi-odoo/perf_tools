@@ -19,6 +19,16 @@ class Finding:
     severity: str
     message: str
     end_line: int = 0  # last physical line of the flagged node (for noqa)
+    gravity: int = 3  # 1-5: what it costs if left alone
+    solvability: int = 3  # 1-5: how safely it can be fixed, 5 is easiest
+    offset: int = 0  # ast col_offset: `col` in bytes, from 0
+
+    @property
+    def priority(self) -> str:
+        if self.gravity >= 4:
+            return "fix now" if self.solvability >= 4 else "plan"
+        return "quick win" if self.gravity >= 2 and self.solvability >= 4 \
+            else "low"
 
     def sort_key(self) -> tuple[str, int, int, str]:
         return (self.path, self.line, self.col, self.code)
@@ -65,7 +75,7 @@ class ModelClass:
     model: str | None  # _name, falling back to _inherit
     fields: dict[str, FieldDecl]
     methods: dict[str, MethodInfo]
-    unique_cols: set[str]  # covered by models.Constraint UNIQUE / UniqueIndex
+    unique_cols: set[str]  # leading columns of `indexes`
     order: str | None = None  # literal _order, when declared
     order_node: ast.stmt | None = None  # the _order assignment, for line info
     inherits: list[str] = dc_field(default_factory=list)  # all of _inherit
@@ -74,6 +84,10 @@ class ModelClass:
     is_abstract: bool = False
     is_transient: bool = False
     is_model: bool = True  # False: a controller, or any other class
+    is_declaration: bool = False  # has a _name, not only an _inherit
+    parent_store: bool = False
+    #: columns of models.Index, UniqueIndex and unique constraints
+    indexes: set[tuple[str, ...]] = dc_field(default_factory=set)
 
     def owner(self, path: str) -> str:
         """What its methods belong to: the model, or this very class."""
@@ -103,6 +117,8 @@ class DomainTerm:
     node: ast.Tuple | ast.List  # the term tuple, for line info
     klass: ModelClass | None
     method: MethodInfo | None
+    #: all the fields searched by the same domain
+    searched: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -156,6 +172,12 @@ class ModuleCtx:
     agg_over_search: list[ShapeHit] = dc_field(default_factory=list)
     #: .filtered(lambda r: r.x == loop_variable) inside that loop
     filtered_join: list[ShapeHit] = dc_field(default_factory=list)
+    #: record = model.browse(loop variable), then a field read on it
+    browse_in_loop: list[ShapeHit] = dc_field(default_factory=list)
+    #: records |= record in a loop
+    union_in_loop: list[ast.AugAssign] = dc_field(default_factory=list)
+    #: `record in records` in a loop over something else
+    membership_in_loop: list[ast.Compare] = dc_field(default_factory=list)
     #: requests.get() and the like
     http_requests: list[ast.Call] = dc_field(default_factory=list)
 
@@ -190,12 +212,18 @@ class Project:
         self.registry: dict[str, dict[str, FieldDecl]] = {}
         #: model name -> set of column names
         self.unique_cols: dict[str, set[str]] = {}
+        self.indexes: dict[str, set[tuple[str, ...]]] = {}
         #: model name -> the other models it inherits from
         self.parents: dict[str, list[str]] = {}
         #: model name -> {_inherits parent -> many2one field}
         self.delegates: dict[str, dict[str, str]] = {}
         self.abstract: set[str] = set()
         self.transient: set[str] = set()
+        #: models whose _name class was parsed, so whose options are known
+        self.declared: set[str] = set()
+        self.parent_store: set[str] = set()
+        #: linted paths that are missing or cannot be parsed
+        self.errors: list[str] = []
         self._fields: dict[str, dict[str, FieldDecl]] = {}
 
     def add(self, mod: ModuleCtx) -> None:
@@ -211,6 +239,7 @@ class Project:
                 fields[name] = old.extended_by(fdecl) if old else fdecl
             self.unique_cols.setdefault(klass.model, set()).update(
                 klass.unique_cols)
+            self.indexes.setdefault(klass.model, set()).update(klass.indexes)
             parents = self.parents.setdefault(klass.model, [])
             parents += [p for p in klass.inherits
                         if p != klass.model and p not in parents]
@@ -219,6 +248,10 @@ class Project:
                 self.abstract.add(klass.model)
             if klass.is_transient:
                 self.transient.add(klass.model)
+            if klass.is_declaration:
+                self.declared.add(klass.model)
+            if klass.parent_store:
+                self.parent_store.add(klass.model)
 
     def fields_of(self, model: str) -> dict[str, FieldDecl]:
         """The fields of a model, those of its mixins included."""
@@ -233,5 +266,23 @@ class Project:
             self._fields[model] = merged
         return self._fields[model]
 
+    def owner(self, model: str | None, name: str) -> str | None:
+        """The model whose table has the field: this one, or the _inherits
+        parent it comes from."""
+        if model is None or name in self.fields_of(model):
+            return model
+        return next((owner for parent in self.delegates.get(model, ())
+                     if (owner := self.owner(parent, name))
+                     and name in self.fields_of(owner)), model)
+
+    def has_index(self, model: str | None, name: str,
+                  searched: frozenset[str] = frozenset()) -> bool:
+        """Does an index serve `name`? One on (a, name) does when `a` is
+        searched too."""
+        return any(name in columns
+                   and searched.issuperset(columns[:columns.index(name)])
+                   for columns in self.indexes.get(model or "", ()))
+
     def field(self, model: str | None, name: str) -> FieldDecl | None:
-        return self.fields_of(model).get(name) if model else None
+        owner = self.owner(model, name)
+        return self.fields_of(owner).get(name) if owner else None

@@ -8,12 +8,13 @@ from typing import TYPE_CHECKING, Any
 
 from .constants import SEVERITIES
 from .model import Finding
-from .registry import ALL_CODES, EXPLAIN
+from .registry import ALL_CODES, EXPLAIN, SCORES
 
 if TYPE_CHECKING:
     from .runner import Config
 
 COLORS = {"error": "\033[31m", "warning": "\033[33m", "info": "\033[36m"}
+PRIORITIES = ("fix now", "plan", "quick win", "low")
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 
 
@@ -27,12 +28,14 @@ def render_text(findings: list[Finding], n_suppressed: int,
     def c(code: str, text: str) -> str:
         return f"{code}{text}{RESET}" if color else text
 
-    for f in sorted(findings, key=lambda f: f.sort_key()):
+    for f in sorted(findings, key=lambda f: (
+            -f.gravity, -f.solvability, f.sort_key())):
         # path:line:col must stay one uninterrupted token (no ANSI codes
         # inside it) so terminals recognize it as a clickable file link
         loc = c(BOLD, f"{_display(f.path)}:{f.line}:{f.col}")
         sev = c(COLORS[f.severity], f.severity)
-        print(f"{loc} {c(BOLD, f.code)} {c(DIM, f.name)} {sev} {f.message}")
+        print(f"{loc} {c(BOLD, f.code)} {c(DIM, f.name)} {sev} "
+              f"G{f.gravity} S{f.solvability} {f.message}")
     if findings:
         print()
     counts = {s: sum(1 for f in findings if f.severity == s)
@@ -43,11 +46,16 @@ def render_text(findings: list[Finding], n_suppressed: int,
     if n_suppressed:
         summary += f", {n_suppressed} suppressed by noqa"
     print(summary)
+    if findings:
+        print(", ".join(
+            f"{n} {p}" for p in PRIORITIES
+            if (n := sum(f.priority == p for f in findings))))
 
 
 def render_json(findings: list[Finding], n_suppressed: int) -> None:
     print(json.dumps({
-        "findings": [vars(f) for f in findings],
+        "findings": [{**{k: v for k, v in vars(f).items() if k != "offset"},
+                      "priority": f.priority} for f in findings],
         "suppressed": n_suppressed,
     }, indent=2))
 
@@ -102,11 +110,13 @@ def render_field_ranking(method: str, rows: list[dict[str, Any]],
 
 
 def list_checks(cfg: Config) -> None:
-    print(f"{'CODE':<7} {'ON':<4} {'SEVERITY':<9} {'NAME':<32} SUMMARY")
+    print(f"{'CODE':<7} {'ON':<4} {'SEVERITY':<9} G S {'NAME':<32} SUMMARY")
     for code in sorted(ALL_CODES):
         name, sev, summary = ALL_CODES[code]
         on = "on" if cfg.enabled(code) else "off"
-        print(f"{code:<7} {on:<4} {sev:<9} {name:<32} {summary}")
+        gravity, solvability = SCORES[code]
+        print(f"{code:<7} {on:<4} {sev:<9} {gravity} {solvability} "
+              f"{name:<32} {summary}")
 
 
 def explain(code: str) -> int:
@@ -115,7 +125,9 @@ def explain(code: str) -> int:
         print(f"unknown check: {code}", file=sys.stderr)
         return 2
     name, sev, summary = ALL_CODES[code]
-    print(f"{code} ({name}, {sev})\n\n{summary}\n")
+    gravity, solvability = SCORES[code]
+    print(f"{code} ({name}, {sev}, gravity {gravity}/5, "
+          f"solvability {solvability}/5)\n\n{summary}\n")
     if code in EXPLAIN:
         print(EXPLAIN[code])
     return 0

@@ -146,7 +146,7 @@ class FlowGraph(CallGraph):
 
     def _locate(self, model: str | None,
                 name: str) -> list[FieldKey] | list[None]:
-        if model and self.project.field(model, name):
+        if model and name in self.project.fields_of(model):
             return [(model, name)]
         for parent, link in self.project.delegates.get(model or "", {}).items():
             found = self._locate(parent, name)
@@ -235,7 +235,8 @@ class FlowGraph(CallGraph):
         """(methods run by each such write, methods run once at flush)."""
         cache_key = (model, frozenset(names), created)
         if cache_key not in self._effects_cache:
-            keys = [(model, n) for n in names if self.project.field(model, n)]
+            keys = [(model, n) for n in names
+                    if n in self.project.fields_of(model)]
             changed = self.changes(keys, created)
             self._effects_cache[cache_key] = (
                 self._inverses(keys) | self._constraints(keys),

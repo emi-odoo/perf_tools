@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING, Iterator
 
+from ..constants import X2MANY
 from ..model import DataFile, DataNode, Finding, Project
 from ..registry import Checker, register
 from .indexes import IndexChecker
@@ -13,6 +14,9 @@ if TYPE_CHECKING:
 
 #: the dotted left-hand side of a domain term: ('a.b', '=', ...)
 DOTTED_TERM_RE = re.compile(r"""[(\[]\s*(['"])(\w+(?:\.\w+)+)\1\s*,""")
+#: a query in a QWeb expression
+QUERY_RE = re.compile(
+    r"\.(search|search_count|search_read|search_fetch|_?read_group)\(")
 MULTI_RECORD_VIEWS = {"list", "tree", "kanban"}
 
 
@@ -37,7 +41,15 @@ class DataChecker(Checker):
         "SD602": ("slow-compute-in-list", "error",
                   "list or kanban shows an unstored compute that queries per "
                   "record"),
+        "SD603": ("query-in-template-loop", "warning",
+                  "query inside a t-foreach"),
+        "SD604": ("x2many-in-list", "info",
+                  "list view showing a x2many"),
+        "SD605": ("gapless-sequence", "info",
+                  "ir.sequence with implementation no_gap"),
     }
+    scores = {"SD601": (4, 2), "SD602": (5, 3), "SD603": (4, 3),
+              "SD604": (3, 4), "SD605": (4, 1)}
     explain = {
         "SD601": "A record rule is added to every query on its model, for "
                  "every user it applies to. Through a One2many/Many2many it "
@@ -49,12 +61,19 @@ class DataChecker(Checker):
                  "the view opens, is sorted or is paged. Batch the compute "
                  "with one _read_group over self, or remove the column. "
                  "optional='hide' may still load the field.",
+        "SD603": "The template runs one query per iteration. Compute the data "
+                 "once in the controller or the report's "
+                 "_get_report_values() and pass a dict to the template.",
+        "SD604": "The list reads the linked records of every row, and their "
+                 "display_name. Fine for a few tags; for long relations show "
+                 "a stored count instead.",
+        "SD605": "A no_gap sequence locks its row until the transaction ends, "
+                 "so records using it are created one at a time. Keep it for "
+                 "documents that legally need gapless numbers.",
     }
 
     def check_project(self, project: Project,
                       cfg: Config) -> Iterator[Finding]:
-        if not (cfg.enabled("SD601") or cfg.enabled("SD602")):
-            return
         by_xmlid = {m.replace(".", "_"): m for m in project.registry}
         slow = self._slow_computes(project)
         for data in project.data_files:
@@ -64,6 +83,7 @@ class DataChecker(Checker):
                         project, data, row, row.attrs.get("model_id", ""),
                         row.attrs.get("domain", ""))
                 continue
+            yield from self._check_template(data, data.root, False)
             for record in _records(data.root):
                 fields = _fields(record)
                 kind = record.attrs.get("model")
@@ -77,10 +97,22 @@ class DataChecker(Checker):
                                 ref.rpartition(".")[2].removeprefix("model_"),
                                 ""),
                             domain.text or domain.attrs.get("eval", ""))
+                elif kind == "ir.sequence" and "implementation" in fields \
+                        and fields["implementation"].text.strip() == "no_gap":
+                    yield self.finding("SD605", data, record)
                 elif kind == "ir.ui.view" and {"model", "arch"} <= set(fields):
                     yield from self._check_view(
                         project, data, fields["arch"],
                         fields["model"].text.strip(), "", slow)
+
+    def _check_template(self, data: DataFile, node: DataNode,
+                        in_loop: bool) -> Iterator[Finding]:
+        if in_loop and any(name.startswith("t-") and QUERY_RE.search(value)
+                           for name, value in node.attrs.items()):
+            yield self.finding("SD603", data, node)
+        for child in node.children:
+            yield from self._check_template(
+                data, child, in_loop or "t-foreach" in node.attrs)
 
     def _check_rule(self, project: Project, data: DataFile, node: DataNode,
                     model: str, domain: str) -> Iterator[Finding]:
@@ -126,6 +158,16 @@ class DataChecker(Checker):
                     f"{kind} view shows '{name}', computed by {compute}() "
                     f"with a query per record (line {line} of its file) — "
                     f"one query per row each time the view opens")
+            if kind in ("list", "tree") and fdecl.ftype in X2MANY \
+                    and child.attrs.get("column_invisible") not in (
+                        "1", "True"):
+                yield self.finding(
+                    "SD604", data, child,
+                    f"list view shows x2many '{name}' — loads the linked "
+                    f"records of every row",
+                    # tags are few, and read in one batch
+                    gravity=1 if child.attrs.get("widget", "").startswith(
+                        "many2many") else None)
             # the sub-views of a x2many show its comodel
             yield from self._check_view(
                 project, data, child, fdecl.comodel, "", slow)

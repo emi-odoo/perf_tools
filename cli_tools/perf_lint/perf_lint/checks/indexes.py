@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Iterator
 from ..astutils import const_str
 from ..constants import INDEXABLE_OPS, LOW_CARDINALITY, X2MANY
 from ..model import FieldDecl, Finding, ModuleCtx, Project
-from ..registry import Checker, register
+from ..registry import Checker, register, suppressed
 
 if TYPE_CHECKING:
     from ..runner import Config
@@ -25,7 +25,11 @@ class IndexChecker(Checker):
                   "over the whole relation"),
         "SD305": ("order-unindexed-field", "warning",
                   "_order sorts on a field declared without index=True"),
+        "SD306": ("child-of-no-parent-store", "warning",
+                  "child_of/parent_of on a model without _parent_store"),
     }
+    scores = {"SD302": (3, 4), "SD303": (1, 4), "SD304": (2, 2),
+              "SD305": (2, 4), "SD306": (3, 3)}
     explain = {
         "SD302": "Heuristic, same-codebase only: the field appears in a "
                  "search domain with an indexable operator but its "
@@ -55,6 +59,12 @@ class IndexChecker(Checker):
                  "them already sorted, and with limit= it reads only the "
                  "first page. Same-codebase heuristic like SD302: only "
                  "fields declared in the linted source are checked.",
+        "SD306": "Without _parent_store the ORM walks the tree with one query "
+                 "per level. Set _parent_store = True and declare "
+                 "parent_path = fields.Char(index=True): one prefix search "
+                 "finds all the descendants. Moving a record then rewrites "
+                 "the path of its descendants, so it suits trees that rarely "
+                 "change.",
     }
 
     def check_project(self, project: Project,
@@ -65,17 +75,28 @@ class IndexChecker(Checker):
         seen_dotted: set[tuple[str | None, str]] = set()
         for mod in project.modules:
             for t in mod.domain_terms:
+                if t.op in ("child_of", "parent_of") and not t.dotted:
+                    tree = (t.model if t.fname == "id" else getattr(
+                        project.field(t.model, t.fname), "comodel", None))
+                    if tree in project.declared - project.parent_store:
+                        yield self.finding(
+                            "SD306", mod, t.node,
+                            f"'{t.op}' on {tree}, which has no "
+                            f"_parent_store — one query per tree level")
                 if t.dotted and cfg.enabled("SD304"):
                     path = const_str(t.node.elts[0]) or ""
                     hop = self._x2many_hop(project, t.model, path)
                     if hop and (t.model, path) not in seen_dotted:
-                        seen_dotted.add((t.model, path))
-                        yield self.finding(
+                        found = self.finding(
                             "SD304", mod, t.node,
                             f"('{path}', ...) traverses x2many '{hop}' — "
                             f"this becomes a nested sub-select over the "
                             f"whole relation; search the child model "
                             f"directly or store an aggregate")
+                        yield found
+                        # a noqa here does not cover the next use
+                        if not suppressed(found, mod.lines):
+                            seen_dotted.add((t.model, path))
                 # =like adds no wildcard: only a literal leading % defeats btree
                 if "like" in t.op and cfg.enabled("SD303") and (
                         not t.op.endswith("=like")
@@ -92,8 +113,9 @@ class IndexChecker(Checker):
                         f"search is intended")
                 if not cfg.enabled("SD302"):
                     continue
+                owner = project.owner(t.model, t.fname)  # through _inherits
                 if t.dotted or t.op not in INDEXABLE_OPS \
-                        or t.fname == "id" or (t.model, t.fname) in seen:
+                        or t.fname == "id" or (owner, t.fname) in seen:
                     continue
                 f = project.field(t.model, t.fname)
                 if f is None or f.ftype in LOW_CARDINALITY \
@@ -107,14 +129,18 @@ class IndexChecker(Checker):
                     continue
                 if f.kw("company_dependent"):
                     continue  # the ORM indexes these by default
-                if t.fname in project.unique_cols.get(t.model or "", set()):
-                    continue  # unique constraint ships its own index
-                seen.add((t.model, t.fname))
+                if project.has_index(owner, t.fname, t.searched):
+                    continue  # models.Index, or a unique constraint
+                use = self.finding("SD302", mod, t.node)
+                if suppressed(use, mod.lines):
+                    yield use  # accepts this search only, not the next ones
+                    continue
+                seen.add((owner, t.fname))
                 where = f"{mod.path}:{t.node.lineno}"
-                fmod, fnode = self._decl_site(project, t.model, f)
+                fmod, fnode = self._decl_site(project, owner, f)
                 yield self.finding(
                     "SD302", fmod or mod, fnode or t.node,
-                    f"{t.model}.{t.fname} is searched (e.g. '{t.op}' at "
+                    f"{owner}.{t.fname} is searched (e.g. '{t.op}' at "
                     f"{where}) but declared without index=True — every "
                     f"lookup seq-scans the table")
 
@@ -126,7 +152,7 @@ class IndexChecker(Checker):
             for klass in mod.models:
                 if not klass.order or klass.order_node is None:
                     continue
-                for part in klass.order.split(","):
+                for rank, part in enumerate(klass.order.split(",")):
                     tokens = part.split()
                     fname = tokens[0] if tokens else ""
                     key = (klass.model, fname)
@@ -143,8 +169,7 @@ class IndexChecker(Checker):
                         continue
                     if f.kw("index", False):
                         continue
-                    if fname in project.unique_cols.get(
-                            klass.model or "", set()):
+                    if project.has_index(klass.model, fname):
                         continue
                     seen.add(key)
                     yield self.finding(
@@ -152,7 +177,9 @@ class IndexChecker(Checker):
                         f"{klass.model or klass.class_name}._order sorts "
                         f"on '{fname}' which is declared without "
                         f"index=True — every default list view and "
-                        f"order-less search() pays a full sort")
+                        f"order-less search() pays a full sort",
+                        # small tables, or an index that would not be used
+                        gravity=1 if rank or fname == "sequence" else None)
 
     @staticmethod
     def _x2many_hop(project: Project, model: str | None,

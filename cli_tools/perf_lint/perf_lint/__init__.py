@@ -17,7 +17,8 @@ Inline suppression (flake8-style):
     anything = ...                        # noqa          (suppress all)
 A file whose first lines contain "# perf-lint: skip-file" is skipped.
 
-Checks (SD1xx loops/N+1 · SD2xx ORM misuse · SD3xx indexing · SD4xx storage):
+Checks (SD1xx loops/N+1 · SD2xx ORM misuse · SD3xx indexing · SD4xx storage ·
+SD5xx network · SD6xx XML/CSV data · SD7xx raw SQL):
     see --list-checks / --explain CODE.
 
 Writing your own check (put this in my_checks.py and pass --plugin):
@@ -51,7 +52,9 @@ Package layout:
     parsing.py     pass 1: model classes, fields, decorators
     scanner.py     pass 2: recordset dataflow + loop-aware query events
     registry.py    Checker base class + @register
-    checks/        built-in checks (loops, orm, indexes, storage)
+    rating.py      gravity adjusted to where the code runs
+    checks/        built-in checks (loops, orm, indexes, storage, network,
+                   data, sql)
     runner.py      toggles, noqa, file discovery, plugins, lint()
     output.py      text/json rendering, --list-checks, --explain
     cli.py         argparse entry point

@@ -14,7 +14,7 @@ from .output import (
     explain, list_checks, render_field_ranking, render_flow,
     render_json, render_scores, render_text,
 )
-from .runner import Config, analyze, lint, load_plugin
+from .runner import Config, analyze, load_plugin
 from .score import score_methods
 
 
@@ -183,8 +183,8 @@ def main(argv: list[str] | None = None) -> int:
               f"(choose from {', '.join(SEVERITIES)})", file=sys.stderr)
         return 2
 
-    findings, n_suppressed = lint(args.paths, args.exclude, cfg,
-                                  _context(args))
+    project, findings, n_suppressed = analyze(
+        args.paths, args.exclude, cfg, _context(args))
     if severities:
         findings = [f for f in findings if f.severity in severities]
 
@@ -194,6 +194,8 @@ def main(argv: list[str] | None = None) -> int:
         color = sys.stdout.isatty() and not args.no_color
         render_text(findings, n_suppressed, color)
 
+    if project.errors:
+        return 2  # already on stderr: a typo in CI must not pass
     if args.fail_on == "never":
         return 0
     threshold = SEV_RANK[args.fail_on]

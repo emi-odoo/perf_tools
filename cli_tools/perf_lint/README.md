@@ -49,7 +49,7 @@ perf-lint . --plugin my_checks.py     # load external checkers
 ```
 
 **Lint whole directories, not single files.** The cross-file checks
-(SD302, SD304, SD305, SD402, SD403, SD404, SD601, SD602) need to see every model definition to
+(SD302, SD304, SD305, SD306, SD402, SD403, SD404, SD601, SD602, SD604) need to see every model definition to
 resolve comodels, indexes and unique constraints; linting one file at a
 time blinds them.
 
@@ -104,6 +104,57 @@ Manifests are read with `ast.literal_eval` — never executed.
 `.git`, `__pycache__`, `node_modules`, `.venv` and `venv` directories are
 always skipped. Unparseable files and nonexistent paths are reported to
 stderr, never silently ignored.
+
+### Gravity and solvability
+
+Each finding carries two numbers from 1 to 5, and the text report starts with
+the worst:
+
+```
+models/order.py:14:13 SD101 query-in-loop error G4 S4 search() runs once per ...
+```
+
+- **Gravity**: what it costs if left alone. 5 is a recompute of all siblings,
+  4 a query per record, 3 a write per record or a missing index, 1 a sort.
+- **Solvability**: how safely it can be fixed. 5 is a one-word edit, 4 a known
+  local recipe, 3 needs understanding, 1 needs a redesign or a migration.
+
+Each check has defaults (`--list-checks`), adjusted to the code found:
+
+| Where | Gravity |
+|-------|---------|
+| two loops deep or more | +1 |
+| `create`, `write`, `@api.constrains`, `name_search`, `display_name` | +1 |
+| TransientModel | −2 |
+| tests, migrations, `*_hook` methods | −2 |
+
+A query in a loop is S4 only when its domain is made of `=` and `in`: that is
+one `_read_group()` and a dict lookup. Together they give the `priority`,
+counted at the end of the report and present in the JSON:
+
+| | S4–5 | S1–3 |
+|---|---|---|
+| **G4–5** | fix now | plan |
+| **G2–3** | quick win | low |
+| **G1** | low | low |
+
+The two are never multiplied: a problem nobody can fix must not look like a
+trivial one. They do not change `severity`, the exit code or
+`perf-lint score`. The source cannot tell 3 records from 3 million, so check
+the size of the table before a big refactoring.
+
+### Which findings to look at first
+
+Sampled on Odoo Community 19.0; not every hit was read.
+
+- **Usually real**: queries in loops (SD101, SD103-105), `browse(id)` in a loop
+  (SD108), `child_of` without `_parent_store` (SD306), `NOT IN (SELECT ...)`
+  (SD702), queries in template loops (SD603).
+- **Depends on the context**: messages, reports, caches, crons, locks and
+  requests (SD109, SD110, SD210, SD213-216, SD405, SD503, SD504, SD701,
+  SD703-705). Often deliberate: read the code before changing it.
+- **Only matters on large sets**: SD211, SD212 and SD604, the most frequent of
+  the `info` checks. Hide them with `--ignore SD211,SD212,SD604`.
 
 ### Scoring methods
 
@@ -193,7 +244,8 @@ An unknown model, method or field exits with code 2.
 
 `0` — no finding at or above the `--fail-on` threshold.
 `1` — at least one finding at or above the threshold (default: warning).
-`2` — `--explain` was given an unknown code, or `score` an unknown target.
+`2` — a path is missing or a file cannot be parsed (whatever `--fail-on` is),
+`--explain` was given an unknown code, or `score` an unknown target.
 
 This makes it drop straight into CI:
 
@@ -209,6 +261,9 @@ Flake8-style, inline:
 tags = self.env["my.tag"].search([])   # noqa: SD201  (known-small table)
 whatever = ...                         # noqa          (suppress everything)
 ```
+
+Text after the codes is ignored. SD302 is reported on the field, but a `noqa`
+on the line of a search accepts that search.
 
 A `noqa` comment on **any physical line of the flagged node** works, so
 multi-line calls can carry the comment wherever it reads best:
@@ -236,18 +291,21 @@ never disappear silently.
 
 Codes are grouped by family: **SD1xx** loops/N+1 · **SD2xx** ORM misuse ·
 **SD3xx** indexing · **SD4xx** storage · **SD5xx** network ·
-**SD6xx** XML/CSV data. Run `--explain CODE` for the long
+**SD6xx** XML/CSV data · **SD7xx** raw SQL. Run `--explain CODE` for the long
 version of any of them.
 
 | Code  | Name | Severity | Detects |
 |-------|------|----------|---------|
 | SD101 | query-in-loop | error | `search`/`_read_group`/`next_by_code`/`exists`/`env.ref`/… executed once per loop iteration |
-| SD102 | write-in-loop | error | `write`/`create`/`unlink` per iteration; `create([listcomp])` in a loop is recognized as chunked batching and *not* flagged |
+| SD102 | write-in-loop | error | `create`/`unlink`/`copy` per iteration, `write` as a `warning` since its SQL is grouped at flush; `create([listcomp])` in a loop is recognized as chunked batching and *not* flagged |
 | SD103 | query-in-compute | error | per-record query inside a compute method |
 | SD104 | query-in-create-write | error | per-record work inside `create()`/`write()` overrides |
 | SD105 | query-in-constrains | error | query inside `@api.constrains`; suggests a `models.Constraint` UNIQUE when the domain shape allows it |
 | SD106 | raw-sql-in-loop | info | `cr.execute` in a loop — info-only, chunked migrations are legitimate |
 | SD107 | flush-in-loop | warning | `flush_*()`/`invalidate_*()` per iteration — defeats write batching and prefetch |
+| SD108 | browse-in-loop | warning | `browse(id)` of a single id from the loop, then a field read on it — nothing is prefetched |
+| SD109 | message-in-loop | info | `message_post`/`message_notify`/`send_mail` per iteration |
+| SD110 | report-in-loop | info | `_render_qweb_*` per iteration |
 | SD201 | unbounded-search-all | warning | `search([])` with no domain and no `limit=` |
 | SD202 | filtered-after-search | warning | `.filtered()` on a `search()` result — the predicate belongs in the domain |
 | SD203 | len-search | warning | `len(search(...))` — use `search_count()` / `_read_group` |
@@ -257,18 +315,38 @@ version of any of them.
 | SD207 | python-agg-after-search | warning | `sum()`/`max()`/`min()` over `mapped()` on a `search()` result — `_read_group` returns the aggregate in one query |
 | SD208 | cron-search-no-limit | info | `search()` without `limit=` in a method with `cron` in its name |
 | SD209 | filtered-join-in-loop | info | `rows.filtered(lambda r: r.x == item)` inside `for item in ...` — quadratic; use `grouped()` |
-| SD302 | unindexed-searched-field | warning | field used in a literal search domain but declared without `index=True` (cross-file; includes Many2one, which Odoo does not index by default; skips Selection/Boolean, company-dependent fields, non-stored compute/related, and unique-constraint columns) |
+| SD210 | write-after-create | warning | `write()` on the record created by the previous statement |
+| SD211 | union-in-loop | info | `records \|= record` in a loop — quadratic |
+| SD212 | membership-in-loop | info | `record in records` in a loop — quadratic |
+| SD213 | offset-paging | info | `search(offset=...)` in a loop |
+| SD214 | cron-no-progress | info | method with `cron` in its name that writes in a loop and never commits |
+| SD215 | cache-clear | info | `clear_cache()` outside of `create`/`write`/`unlink` |
+| SD216 | set-param | info | `set_param()` outside of `res.config.settings` and hooks |
+| SD217 | ormcache-on-recordset | warning | `@ormcache('self.ids')` and the like |
+| SD302 | unindexed-searched-field | warning | field used in a literal search domain but declared without `index=True` (cross-file; includes Many2one, which Odoo does not index by default; skips Selection/Boolean, company-dependent fields, non-stored compute/related, and columns served by a unique constraint or `models.Index`: the second column of one counts when the first is in the same domain) |
 | SD303 | ilike-domain | info | `like`/`ilike`/`=ilike` in domains (`=like` only with a literal leading `%`), unless the field has `index='trigram'` |
 | SD304 | dotted-domain-x2many | info | dotted domain path through a One2many/Many2many — nested sub-select over the whole relation |
 | SD305 | order-unindexed-field | warning | `_order` sorts on a field declared without `index=True` — every default list view pays a full sort (cross-file, same skip-list as SD302, plus Many2one) |
+| SD306 | child-of-no-parent-store | warning | `child_of`/`parent_of` on a model whose `_name` class was parsed and has no `_parent_store` |
 | SD401 | binary-in-table | warning | `fields.Binary(attachment=False)` |
 | SD402 | stored-compute-x2many-depends | error | `store=True` compute whose `@api.depends` path goes through a Many2one and then a x2many back to its own model (`partner_id.ticket_ids`) — a recompute grenade. A plain `line_ids.amount` total is fine |
 | SD403 | stored-related-x2many | error | `related=` with `store=True` on the same kind of path — same grenade, framework-written |
 | SD404 | stored-many2many-depends | info | stored compute/related that depends through a Many2many — one change recomputes every linked record |
+| SD405 | image-full-size | info | `fields.Image` users can upload to, without `max_width`/`max_height` |
 | SD501 | http-request-in-loop | error | `requests.*` once per loop iteration, with the transaction open |
 | SD502 | http-request-no-timeout | warning | `requests.*` without `timeout=` |
+| SD503 | http-request-after-write | info | `requests.*` after a write in the same method |
+| SD504 | sleep-in-model | info | `time.sleep()` in a model method |
 | SD601 | rule-through-x2many | warning | record rule (`ir.rule`, or `ir.access` in XML/CSV) whose domain goes through a x2many |
 | SD602 | slow-compute-in-list | error | list or kanban view showing an unstored compute that queries per record |
+| SD603 | query-in-template-loop | warning | query in a `t-*` attribute inside a `t-foreach` |
+| SD604 | x2many-in-list | info | list view showing a x2many |
+| SD605 | gapless-sequence | info | `ir.sequence` record with `no_gap` |
+| SD701 | sql-select-star | info | `SELECT *` from a table |
+| SD702 | sql-not-in-subquery | warning | `NOT IN (SELECT ...)` |
+| SD703 | sql-function-on-column | info | `WHERE lower(name) = ...`, `x::date = ...` |
+| SD704 | sql-lock-table | warning | `LOCK TABLE` |
+| SD705 | sql-for-update-waits | info | `FOR UPDATE` without `NOWAIT`/`SKIP LOCKED` |
 
 Loop findings classify to the most specific applicable code
 (SD103/104/105 by context) and fall back to SD101/SD102 when the specific
@@ -321,19 +399,21 @@ perf_lint/
 ├── parsing.py      # pass 1: models, fields, decorators → registry
 ├── context.py      # --addons-path: manifest deps → context addon dirs
 ├── scanner.py      # pass 2: recordset dataflow + loop-aware query events
-├── registry.py     # Checker base class, @register, ALL_CODES, EXPLAIN
-├── runner.py       # toggles, noqa, file discovery, plugins, lint()
+├── registry.py     # Checker base class, @register, ALL_CODES, EXPLAIN, noqa
+├── rating.py       # gravity adjusted to where the code runs
+├── runner.py       # toggles, file discovery, plugins, lint()
 ├── datafiles.py    # XML/CSV with line numbers
 ├── score.py        # `perf-lint score`: call graph, cost compounded by loops
 ├── flow.py         # `perf-lint score model.method`: what the ORM triggers
 ├── output.py       # text/json rendering, --list-checks, --explain
 └── checks/
-    ├── loops.py    # SD101-107
-    ├── orm.py      # SD201-209
-    ├── indexes.py  # SD302-305
-    ├── storage.py  # SD401-404
-    ├── network.py  # SD501-502
-    └── data.py     # SD601-602
+    ├── loops.py    # SD101-110
+    ├── orm.py      # SD201-217
+    ├── indexes.py  # SD302-306
+    ├── storage.py  # SD401-405
+    ├── network.py  # SD501-504
+    ├── data.py     # SD601-605
+    └── sql.py      # SD701-705
 ```
 
 ## Tests
@@ -407,6 +487,12 @@ Optionally add a long description for `--explain`:
 explain = {"X901": "Committing mid-transaction breaks atomicity because ..."}
 ```
 
+and the default gravity and solvability (else derived from the severity):
+
+```python
+scores = {"X901": (4, 3)}
+```
+
 ### 2. Implement `check_module` and/or `check_project`
 
 ```python
@@ -431,6 +517,7 @@ an optimization (the built-ins do it to skip work).
 ```python
 yield self.finding("X901", mod, node)                    # uses the summary
 yield self.finding("X901", mod, node, "custom message")  # overrides it
+yield self.finding("X901", mod, node, gravity=2, solvability=5)  # this case
 ```
 
 `self.finding(...)` builds the `Finding` from the AST node's position,
@@ -458,7 +545,8 @@ multi-line statement.
 | `project.modules` | every `ModuleCtx` in the run |
 | `project.field(model, name)` | the `FieldDecl` for a field, wherever it was declared (also across `_inherit` extensions and mixins) — `None` if unknown |
 | `project.data_files` | XML and `ir.access.csv` files, as `DataFile`; pass one to `self.finding` in place of `mod` |
-| `project.unique_cols` | model name → set of columns covered by UNIQUE constraints |
+| `project.unique_cols` | model name → leading columns of its indexes and UNIQUE constraints |
+| `project.has_index(model, name, searched)` | does an index serve `name`, when the fields in `searched` are searched too? |
 
 The high-leverage move: **prefer the pre-digested events over raw AST.**
 `mod.query_events` already carries loop context and recordset resolution

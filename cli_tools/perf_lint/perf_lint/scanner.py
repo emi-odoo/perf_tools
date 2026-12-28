@@ -76,6 +76,8 @@ class FuncScanner(ast.NodeVisitor):
         self.loops: list[ast.AST] = []
         #: per-record lambda -> the recordset it runs over, when known
         self.lambda_loops: dict[ast.Lambda, Resolved | None] = {}
+        #: name -> the browse(loop variable) call it was assigned from
+        self.browsed: dict[str, ast.Call] = {}
         #: name -> the search() call it was assigned from (for limit= checks)
         self.search_origin: dict[str, ast.Call] = {}
 
@@ -103,6 +105,10 @@ class FuncScanner(ast.NodeVisitor):
                     return ("record", fdecl.comodel)
                 # a Reference points to a record of any model
                 return ("record", None) if fdecl.ftype == "Reference" else None
+            if e.attr == "_origin":
+                return base
+            if e.attr.startswith("_"):  # _context, _ids, _fields...
+                return None
             # unknown attribute on a recordset: assume it may be one too
             return ("record", None)
         if isinstance(e, ast.Subscript):
@@ -136,25 +142,30 @@ class FuncScanner(ast.NodeVisitor):
         if kind and isinstance(node.target, ast.Name):
             self.symbols[node.target.id] = ("record", kind[1])
         self.loops.append(node)
-        for stmt in node.body + node.orelse:
+        for stmt in node.body:
             self.visit(stmt)
         self.loops.pop()
+        for stmt in node.orelse:  # runs once, after the loop
+            self.visit(stmt)
 
     def visit_While(self, node: ast.While) -> None:
         self.loops.append(node)  # test + body both run per iteration
         self.visit(node.test)
-        for stmt in node.body + node.orelse:
+        for stmt in node.body:
             self.visit(stmt)
         self.loops.pop()
+        for stmt in node.orelse:
+            self.visit(stmt)
 
     def _visit_comp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp
                     | ast.DictComp, elts: list[ast.expr]) -> None:
-        for gen in node.generators:
+        for i, gen in enumerate(node.generators):
             self.visit(gen.iter)
             kind = self.resolve(gen.iter)
             if kind and isinstance(gen.target, ast.Name):
                 self.symbols[gen.target.id] = ("record", kind[1])
-        self.loops.append(node)
+            if i == 0:  # the next iterables run once per item of this one
+                self.loops.append(node)
         for gen in node.generators:
             for cond in gen.ifs:
                 self.visit(cond)
@@ -203,13 +214,76 @@ class FuncScanner(ast.NodeVisitor):
                     self.search_origin[t.id] = origin
                 else:
                     self.search_origin.pop(t.id, None)
+                self.browsed.pop(t.id, None)
+                if browse := self._browse_in_loop(node.value):
+                    self.browsed[t.id] = browse
             else:
                 self.visit(t)
+
+    # -- loops over records ---------------------------------------------------
+    def _loop_targets(self) -> set[str]:
+        return {n.id for loop in self.loops for t in (
+            [loop.target] if isinstance(loop, ast.For)
+            else [g.target for g in getattr(loop, "generators", ())])
+            for n in ast.walk(t) if isinstance(n, ast.Name)} | {
+            arg.arg for loop in self.loops if isinstance(loop, ast.Lambda)
+            for arg in loop.args.args}
+
+    def _browse_in_loop(self, e: ast.AST) -> ast.Call | None:
+        """The browse(id) at the root of a chain, when `id` is a single one
+        that comes from the loop."""
+        while isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
+            if e.func.attr == "with_prefetch":
+                return None
+            if e.func.attr == "browse":
+                arg = e.args[0] if e.args else None
+                if arg is None or isinstance(arg, (
+                        ast.List, ast.ListComp, ast.Tuple, ast.GeneratorExp)):
+                    return None
+                name = arg.slice if isinstance(arg, ast.Subscript) else arg
+                label = const_str(name) or getattr(name, "attr", None) \
+                    or getattr(name, "id", None)
+                # an unnamed value, a slice or `ids` may hold many
+                single = label and not label.endswith("s")
+                return e if single and self._loop_targets() & _names(arg) \
+                    else None
+            if e.func.attr not in CHAIN_METHODS:
+                return None
+            e = e.func.value
+        return None
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        if self.loops and isinstance(node.op, (ast.BitOr, ast.Add)) \
+                and isinstance(node.target, ast.Name) \
+                and self.resolve(node.target) and self.resolve(node.value):
+            self.mod.union_in_loop.append(node)
+        self.generic_visit(node)
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        if self.loops and len(node.ops) == 1 \
+                and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            records, targets = node.comparators[0], self._loop_targets()
+            many = self.resolve(records)
+            if many and many[1] and self.resolve(node.left) \
+                    and targets & _names(node.left) \
+                    and not targets & _names(records):
+                self.mod.membership_in_loop.append(node)
+        self.generic_visit(node)
 
     # -- fields ---------------------------------------------------------------
     def visit_Attribute(self, node: ast.Attribute) -> None:
         owner = self.resolve(node.value)
         if owner:
+            browse = (self.browsed.get(node.value.id)
+                      if isinstance(node.value, ast.Name)
+                      else self._browse_in_loop(node.value))
+            if browse and self.loops and isinstance(node.ctx, ast.Load) \
+                    and node.attr != "id" \
+                    and self.project.field(owner[1], node.attr) \
+                    and all(browse is not hit[0]
+                            for hit in self.mod.browse_in_loop):
+                self.mod.browse_in_loop.append(
+                    (browse, self.klass, self.method))
             self._add_access(owner[1], node.attr,
                              isinstance(node.ctx, ast.Store))
         self.generic_visit(node)
@@ -349,10 +423,7 @@ class FuncScanner(ast.NodeVisitor):
         if not (isinstance(fn, ast.Lambda) and fn.args.args
                 and isinstance(call.func, ast.Attribute)):
             return False
-        targets = {n.id for loop in self.loops for t in (
-            [loop.target] if isinstance(loop, ast.For)
-            else [g.target for g in getattr(loop, "generators", ())])
-            for n in ast.walk(t) if isinstance(n, ast.Name)}
+        targets = self._loop_targets()
         # names set in the loop body change with the iteration as well
         changing = targets | {
             n.id for loop in self.loops for n in ast.walk(loop)
@@ -388,6 +459,10 @@ class FuncScanner(ast.NodeVisitor):
             self._extract_domain(node.args[0], model)
 
     def _extract_domain(self, domain: ast.List, model: str | None) -> None:
+        searched = frozenset(
+            name for term in domain.elts
+            if isinstance(term, (ast.Tuple, ast.List)) and term.elts
+            and (name := const_str(term.elts[0])))
         for term in domain.elts:
             if isinstance(term, (ast.Tuple, ast.List)) \
                     and len(term.elts) == 3:
@@ -396,7 +471,7 @@ class FuncScanner(ast.NodeVisitor):
                 if fname and op:
                     self.mod.domain_terms.append(DomainTerm(
                         model, fname.split(".")[0], "." in fname, op,
-                        term.elts[2], term, self.klass, self.method))
+                        term.elts[2], term, self.klass, self.method, searched))
 
 
 def scan_module(mod: ModuleCtx, project: Project) -> None:

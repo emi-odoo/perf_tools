@@ -24,7 +24,11 @@ class StorageChecker(Checker):
                   "recompute grenade"),
         "SD404": ("stored-many2many-depends", "info",
                   "stored field depends through a Many2many"),
+        "SD405": ("image-full-size", "info",
+                  "fields.Image without max_width/max_height"),
     }
+    scores = {"SD401": (2, 1), "SD402": (5, 2), "SD403": (5, 3),
+              "SD404": (3, 2), "SD405": (2, 4)}
     explain = {
         "SD401": "attachment=False stores binaries in the table/TOAST: "
                  "backups balloon and every seq scan walks the bloat. The "
@@ -49,14 +53,28 @@ class StorageChecker(Checker):
                  "recompute grenade when one record is linked to "
                  "thousands (a tag on every ticket). Info-level because "
                  "only the data can tell.",
+        "SD405": "The image is stored and served at the size it was uploaded, "
+                 "often several MB. Set max_width and max_height, or inherit "
+                 "image.mixin, which also stores smaller versions.",
     }
 
     def check_module(self, mod: ModuleCtx, project: Project,
                      cfg: Config) -> Iterator[Finding]:
-        if not cfg.enabled("SD401"):
-            return
         for klass in mod.models:
             for f in klass.fields.values():
+                if f.ftype == "Image":
+                    # the kwargs may be on the field being extended; a
+                    # compute only counts when users can upload over it
+                    full = project.field(klass.model, f.name) or f
+                    if not (full.kwargs.keys() & {
+                            "max_width", "max_height", "related"}
+                            or full.kw("compute")
+                            and full.kw("readonly") is not False):
+                        yield self.finding(
+                            "SD405", mod, f.node,
+                            f"{klass.model or klass.class_name}.{f.name}: "
+                            f"stored at the size it was uploaded; set "
+                            f"max_width and max_height")
                 if f.ftype == "Binary" and f.kw("attachment", True) is False:
                     yield self.finding(
                         "SD401", mod, f.node,

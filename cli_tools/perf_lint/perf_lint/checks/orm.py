@@ -59,6 +59,31 @@ class OrmMisuseChecker(Checker):
         "SD209": ("filtered-join-in-loop", "info",
                   ".filtered() on the loop variable — quadratic; group once "
                   "with grouped()"),
+        "SD210": ("write-after-create", "warning",
+                  "write() on the record created just before"),
+        "SD211": ("union-in-loop", "info",
+                  "records |= record in a loop — copies the set each time"),
+        "SD212": ("membership-in-loop", "info",
+                  "`record in records` in a loop — scans the set each time"),
+        "SD213": ("offset-paging", "info",
+                  "search(offset=...) in a loop — PostgreSQL still reads the "
+                  "skipped rows"),
+        "SD214": ("cron-no-progress", "info",
+                  "cron writing in a loop without _commit_progress()"),
+        "SD215": ("cache-clear", "info",
+                  "clear_cache() in a business method — every worker reloads"),
+        "SD216": ("set-param", "info",
+                  "set_param() outside of the settings — clears the cache of "
+                  "every worker"),
+        "SD217": ("ormcache-on-recordset", "warning",
+                  "@ormcache keyed on a recordset or its ids"),
+    }
+    scores = {
+        "SD201": (3, 3), "SD202": (2, 3), "SD203": (2, 5), "SD204": (1, 4),
+        "SD205": (2, 5), "SD206": (2, 5), "SD207": (3, 4), "SD208": (4, 3),
+        "SD209": (3, 4), "SD210": (2, 4), "SD211": (2, 4), "SD212": (2, 4),
+        "SD213": (3, 3), "SD214": (3, 3), "SD215": (4, 3), "SD216": (4, 3),
+        "SD217": (3, 3),
     }
     explain = {
         "SD201": "search([]) with no domain and no limit loads the whole "
@@ -102,7 +127,105 @@ class OrmMisuseChecker(Checker):
                  "lines.grouped('order_id') does it in one pass, then "
                  "by_order.get(order). No query is involved, so it only "
                  "matters on large sets.",
+        "SD210": "create() then write() on the same record runs the "
+                 "overrides, constraints and recomputes twice. Pass "
+                 "everything to create().",
+        "SD211": "Recordsets are immutable: each |= copies all the previous "
+                 "records, so the loop is quadratic. Collect ids in a list "
+                 "and browse() them once, or use union(*list). Only matters "
+                 "on large sets.",
+        "SD212": "`in` compares with the records one by one. Before the loop, "
+                 "take `ids = set(records.ids)` and test `record.id in ids`, "
+                 "or use the `&` and `-` operators. Only matters on large "
+                 "sets.",
+        "SD213": "OFFSET 100000 reads and drops 100000 rows, so each page is "
+                 "slower than the previous one. Page on the id instead: "
+                 "[('id', '>', last_id)] with order='id'. It is also safe "
+                 "when the loop changes what the domain matches.",
+        "SD214": "Everything runs in one transaction: row locks are kept "
+                 "until the end, and a timeout loses all the work. Call "
+                 "self.env['ir.cron']._commit_progress() after each batch.",
+        "SD215": "Clearing the registry cache makes every worker compute its "
+                 "content again. Expected in create/write/unlink of a "
+                 "configuration model, not in something users run all day.",
+        "SD216": "Any ir.config_parameter change clears the `stable` cache of "
+                 "every worker, and all writers of one key wait for the same "
+                 "row. Store counters and last-run dates on a normal model.",
+        "SD217": "The cache only hits when the very same set of ids comes "
+                 "back, and each new set takes a slot from a useful entry. "
+                 "Key it on a single id, or on the fields the result depends "
+                 "on.",
     }
+
+    def _write_after_create(self, mod: ModuleCtx) -> Iterator[Finding]:
+        events = {id(ev.node): ev for ev in mod.query_events
+                  if ev.fname in ("create", "write")}
+        for parent in ast.walk(mod.tree):
+            for block in ("body", "orelse", "finalbody"):
+                stmts = getattr(parent, block, None)
+                if not isinstance(stmts, list):  # a lambda, an `x if y else z`
+                    continue
+                for first, second in zip(stmts, stmts[1:]):
+                    if not (isinstance(first, ast.Assign)
+                            and isinstance(first.targets[0], ast.Name)
+                            and isinstance(second, ast.Expr)):
+                        continue
+                    created = events.get(id(first.value))
+                    written = events.get(id(second.value))
+                    if created and created.fname == "create" and written \
+                            and written.fname == "write" \
+                            and isinstance(written.node.func, ast.Attribute) \
+                            and isinstance(written.node.func.value, ast.Name) \
+                            and written.node.func.value.id \
+                            == first.targets[0].id:
+                        yield self.finding(
+                            "SD210", mod, written.node,
+                            "write() on the record created just before — "
+                            "overrides, constraints and recomputes run twice; "
+                            "pass these values to create()")
+
+    def _cron_progress(self, mod: ModuleCtx) -> Iterator[Finding]:
+        seen: set[int] = set()
+        for ev in mod.query_events:
+            method = ev.method
+            if method and ev.klass and ev.kind == "write" and ev.in_loop \
+                    and "cron" in method.name.split("_") \
+                    and id(method) not in seen \
+                    and not any(isinstance(n, ast.Attribute) and n.attr in (
+                        "_commit_progress", "commit", "_notify_progress")
+                        for n in ast.walk(method.node)):
+                seen.add(id(method))
+                yield self.finding(
+                    "SD214", mod, ev.node,
+                    f"{method.name}() writes in a loop in a single "
+                    f"transaction — a timeout loses all the work; call "
+                    f"_commit_progress() after each batch")
+
+    def _cache_checks(self, mod: ModuleCtx) -> Iterator[Finding]:
+        for ev in mod.query_events:
+            if ev.fname in ("clear_cache", "clear_caches") \
+                    and not ev.in_loop and ev.klass and ev.klass.is_model \
+                    and ev.method and ev.method.name not in (
+                        "create", "write", "unlink", "copy", "init",
+                        "_register_hook"):
+                yield self.finding(
+                    "SD215", mod, ev.node,
+                    f"{ev.fname}() in {ev.method.name}() — every worker "
+                    f"computes the cached values again")
+        for call in mod.calls:
+            if call.name == "set_param" and call.klass \
+                    and call.klass.model not in (
+                        "res.config.settings", "ir.config_parameter") \
+                    and call.method.name not in ("init", "_register_hook"):
+                yield self.finding("SD216", mod, call.node)
+        for klass in mod.models:
+            for method in klass.methods.values():
+                for dec in method.node.decorator_list:
+                    if isinstance(dec, ast.Call) and ast.unparse(
+                            dec.func).endswith("ormcache") and any(
+                            const_str(a) in ("self", "self.ids", "self._ids")
+                            for a in dec.args):
+                        yield self.finding("SD217", mod, dec)
 
     def _check_cron(self, mod: ModuleCtx) -> Iterator[Finding]:
         for ev in mod.query_events:
@@ -126,6 +249,19 @@ class OrmMisuseChecker(Checker):
                     "SD201", mod, ev.node,
                     f"{ev.fname}([]) loads every record{model}; add a "
                     f"domain or limit= — noqa for known-small tables")
+        yield from self._write_after_create(mod)
+        yield from self._cron_progress(mod)
+        yield from self._cache_checks(mod)
+        for union in mod.union_in_loop:
+            yield self.finding("SD211", mod, union)
+        for test in mod.membership_in_loop:
+            yield self.finding("SD212", mod, test)
+        for ev in mod.query_events:
+            if ev.in_loop and ev.fname in SEARCHY and any(
+                    kw.arg == "offset" and not isinstance(
+                        # an item of the loop: one search each, not pages
+                        kw.value, (ast.Constant, ast.Subscript)) for kw in ev.node.keywords):
+                yield self.finding("SD213", mod, ev.node)
         if cfg.enabled("SD202"):
             for node, klass, method in mod.filtered_after_search:
                 yield self.finding(

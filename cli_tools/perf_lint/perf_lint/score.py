@@ -89,7 +89,7 @@ class CallGraph:
 
     def _add_costs(self, mod: ModuleCtx, findings: list[Finding]) -> None:
         # a loop the linter accepts (chunking, noqa, --ignore) is not a loop
-        in_loop = {(f.line, f.col - 1) for f in findings
+        in_loop = {(f.line, f.offset) for f in findings
                    if f.code.startswith("SD1")}
         # the query of super().write() is that of the write() being overridden
         to_super = {id(call.node) for call in mod.calls if call.is_super}
@@ -106,14 +106,16 @@ class CallGraph:
                  for m in k.methods.values()]
         spans += [(m.node.lineno, m.node.end_lineno or 0, _key(mod, None, m))
                   for m in mod.functions]
+        queries = {(ev.node.lineno, ev.node.col_offset)
+                   for ev in mod.query_events}
         for f in findings:
-            if f.code.startswith("SD1"):
+            if f.code.startswith("SD1") and (f.line, f.offset) in queries:
                 continue  # already counted, as a query inside a loop
             for start, end, key in spans:
                 if start <= f.line <= end:
                     self.units[key].costs.append(Cost(
                         SEVERITY_COST[f.severity],
-                        mod.loop_depth.get((f.line, f.col - 1), 0),
+                        mod.loop_depth.get((f.line, f.offset), 0),
                         f"{f.code} {f.name}", f.path, f.line))
 
     def _add_calls(self, mod: ModuleCtx) -> None:

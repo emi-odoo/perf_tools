@@ -43,7 +43,7 @@ def _parse_csv(lines: list[str]) -> DataNode:
     return root
 
 
-def load_data_file(path: str) -> DataFile | None:
+def load_data_file(path: str, errors: list[str]) -> DataFile | None:
     is_csv = path.endswith(".csv")
     if is_csv and os.path.basename(path) != "ir.access.csv":
         return None
@@ -54,5 +54,6 @@ def load_data_file(path: str) -> DataFile | None:
         root = _parse_csv(lines) if is_csv else _parse_xml(source)
     except (OSError, UnicodeDecodeError, csv.Error, expat.ExpatError) as exc:
         print(f"perf_lint: cannot parse {path}: {exc}", file=sys.stderr)
+        errors.append(path)
         return None
     return DataFile(path, lines, root)

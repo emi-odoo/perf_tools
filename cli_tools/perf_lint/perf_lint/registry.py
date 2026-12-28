@@ -15,6 +15,7 @@ Built-in checks live in perf_lint.checks; external ones are loaded with
 from __future__ import annotations
 
 import ast
+import re
 from typing import TYPE_CHECKING, Iterable
 
 from .model import DataFile, DataNode, Finding, ModuleCtx, Project
@@ -28,6 +29,28 @@ CodeInfo = tuple[str, str, str]
 CHECKERS: list[Checker] = []
 ALL_CODES: dict[str, CodeInfo] = {}
 EXPLAIN: dict[str, str] = {}  # code -> long what/why/fix text
+#: code -> (gravity, solvability), before the adjustments of rating.py
+SCORES: dict[str, tuple[int, int]] = {}
+#: for the codes that declare none
+DEFAULT_SCORES = {"error": (4, 3), "warning": (3, 3), "info": (2, 3)}
+
+NOQA_RE = re.compile(r"#\s*noqa(?::\s*(?P<codes>[A-Z0-9, ]+))?", re.I)
+
+
+def suppressed(finding: Finding, lines: list[str]) -> bool:
+    """A noqa on ANY physical line of the flagged node suppresses it."""
+    last = max(finding.end_line, finding.line)
+    for lineno in range(finding.line, min(last, len(lines)) + 1):
+        m = NOQA_RE.search(lines[lineno - 1])
+        if not m:
+            continue
+        codes = m.group("codes")
+        if not codes:
+            return True  # bare noqa
+        # the codes may be followed by an explanation
+        if finding.code in re.findall(r"[A-Z]+[0-9]+", codes.upper()):
+            return True
+    return False
 
 
 def register(cls: type[Checker]) -> type[Checker]:
@@ -36,6 +59,8 @@ def register(cls: type[Checker]) -> type[Checker]:
     CHECKERS.append(inst)
     ALL_CODES.update(cls.codes)
     EXPLAIN.update(getattr(cls, "explain", {}))
+    for code, (_name, severity, _summary) in cls.codes.items():
+        SCORES[code] = cls.scores.get(code, DEFAULT_SCORES[severity])
     return cls
 
 
@@ -44,6 +69,8 @@ class Checker:
     codes: dict[str, CodeInfo] = {}
     #: optional: code -> long explanation shown by --explain
     explain: dict[str, str] = {}
+    #: optional: code -> (gravity, solvability), each 1-5
+    scores: dict[str, tuple[int, int]] = {}
 
     def check_module(self, mod: ModuleCtx, project: Project,
                      cfg: Config) -> Iterable[Finding]:
@@ -57,8 +84,17 @@ class Checker:
 
     def finding(self, code: str, mod: ModuleCtx | DataFile,
                 node: ast.stmt | ast.expr | DataNode,
-                message: str | None = None) -> Finding:
+                message: str | None = None, *, severity: str | None = None,
+                gravity: int | None = None,
+                solvability: int | None = None) -> Finding:
+        """The keyword arguments replace the defaults of the code."""
         name, sev, summary = ALL_CODES[code]
-        return Finding(mod.path, node.lineno, node.col_offset + 1,
-                       code, name, sev, message or summary,
-                       node.end_lineno or node.lineno)
+        col = node.col_offset
+        if isinstance(node, ast.AST):  # counted in UTF-8 bytes
+            line = mod.lines[node.lineno - 1].encode()
+            col = len(line[:col].decode(errors="ignore"))
+        return Finding(mod.path, node.lineno, col + 1,
+                       code, name, severity or sev, message or summary,
+                       node.end_lineno or node.lineno,
+                       gravity or SCORES[code][0],
+                       solvability or SCORES[code][1], node.col_offset)

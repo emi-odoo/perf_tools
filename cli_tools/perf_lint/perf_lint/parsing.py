@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import re
 import sys
 
@@ -28,22 +29,40 @@ def parse_field(name: str, call: ast.Call) -> FieldDecl | None:
     return FieldDecl(name, ftype, call, kwargs, comodel)
 
 
-def parse_unique_cols(call: ast.Call,
-                      declared_fields: dict[str, FieldDecl]) -> set[str]:
-    """Columns covered by models.Constraint('UNIQUE (...)') / UniqueIndex."""
+def _index_columns(sql: str) -> set[tuple[str, ...]]:
+    """{(a, b)} for `UNIQUE (a, b)`, up to the first expression."""
+    columns: list[str] = []
+    for part in sql.lower().partition("(")[2].split(","):
+        m = re.fullmatch(r"\s*([a-z_]\w*)(?:\s+(?:asc|desc))?\s*(\).*)?",
+                         part, re.S)
+        if not m:
+            break
+        columns.append(m.group(1))
+        if m.group(2):
+            break
+    return {tuple(columns)} if columns else set()
+
+
+def parse_index(call: ast.Call) -> set[tuple[str, ...]]:
+    """Columns of models.Constraint('UNIQUE (...)'), UniqueIndex or Index."""
     func = call.func
     if not (isinstance(func, ast.Attribute)
             and isinstance(func.value, ast.Name)
             and func.value.id == "models"
-            and func.attr in ("Constraint", "UniqueIndex")):
+            and func.attr in ("Constraint", "UniqueIndex", "Index")):
         return set()
     sql = const_str(call.args[0]) if call.args else None
-    if not sql:
+    if not sql or func.attr == "Constraint" and "unique" not in sql.lower():
         return set()
-    if func.attr == "Constraint" and "unique" not in sql.lower():
-        return set()
-    words = set(re.findall(r"[a-z_][a-z0-9_]*", sql.lower()))
-    return words & set(declared_fields)
+    return _index_columns(sql)
+
+
+def parse_sql_constraints(value: ast.expr) -> set[tuple[str, ...]]:
+    """Same, for _sql_constraints = [(name, 'unique(...)', message)]."""
+    return {columns for item in getattr(value, "elts", ())
+            if isinstance(item, ast.Tuple) and len(item.elts) > 1
+            and (sql := const_str(item.elts[1])) and "unique" in sql.lower()
+            for columns in _index_columns(sql)}
 
 
 def parse_method(node: ast.FunctionDef | ast.AsyncFunctionDef) -> MethodInfo:
@@ -73,13 +92,19 @@ def parse_class(node: ast.ClassDef) -> ModelClass:
     order_node: ast.stmt | None = None
     fields: dict[str, FieldDecl] = {}
     methods: dict[str, MethodInfo] = {}
-    unique: set[str] = set()
+    indexes: set[tuple[str, ...]] = set()
+    parent_store = False
     for stmt in node.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
                 and isinstance(stmt.targets[0], ast.Name):
             tname = stmt.targets[0].id
             if tname == "_name":
                 name = const_str(stmt.value)
+            elif tname == "_parent_store":
+                parent_store = isinstance(stmt.value, ast.Constant) \
+                    and stmt.value.value is True
+            elif tname == "_sql_constraints":
+                indexes |= parse_sql_constraints(stmt.value)
             elif tname == "_order":
                 order = const_str(stmt.value)
                 order_node = stmt
@@ -97,6 +122,7 @@ def parse_class(node: ast.ClassDef) -> ModelClass:
                         map(const_str, stmt.value.keys),
                         map(const_str, stmt.value.values)) if parent and fname}
             elif isinstance(stmt.value, ast.Call):
+                indexes |= parse_index(stmt.value)
                 f = parse_field(tname, stmt.value)
                 if f:
                     fields[tname] = f
@@ -109,10 +135,6 @@ def parse_class(node: ast.ClassDef) -> ModelClass:
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             m = parse_method(stmt)
             methods[m.name] = m
-    # second pass for constraints (needs the full field list)
-    for stmt in node.body:
-        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
-            unique |= parse_unique_cols(stmt.value, fields)
     is_model = bool(bases or name or inherit)
     compute_names = {f.kw("compute") for f in fields.values()
                      if isinstance(f.kw("compute"), str)}
@@ -120,18 +142,20 @@ def parse_class(node: ast.ClassDef) -> ModelClass:
         m.is_compute = (m.name.startswith("_compute_")
                         or m.name in compute_names or bool(m.depends))
     return ModelClass(node, node.name, name or inherit, fields, methods,
-                      unique, order, order_node, inherits, delegates,
+                      {columns[0] for columns in indexes}, order, order_node, inherits, delegates,
                       "AbstractModel" in bases, "TransientModel" in bases,
-                      is_model)
+                      is_model, name is not None, parent_store, indexes)
 
 
-def analyze_file(path: str) -> ModuleCtx | None:
+def analyze_file(path: str, errors: list[str]) -> ModuleCtx | None:
     try:
-        with open(path, encoding="utf-8") as fh:
-            source = fh.read()
+        with open(path, "rb") as fh:  # may have a BOM or a coding cookie
+            source = importlib.util.decode_source(fh.read())
         tree = ast.parse(source, filename=path)
-    except (SyntaxError, UnicodeDecodeError, OSError) as exc:
+    # ValueError: undecodable, or a null byte before Python 3.12
+    except (SyntaxError, ValueError, OSError) as exc:
         print(f"perf_lint: cannot parse {path}: {exc}", file=sys.stderr)
+        errors.append(path)
         return None
     lines = source.splitlines()
     if any("perf-lint: skip-file" in ln for ln in lines[:5]):

@@ -1767,6 +1767,455 @@ class CatalogueTests(unittest.TestCase):
         self.assertIn("cannot parse", err.getvalue())
 
 
+class ReviewFixTests(unittest.TestCase):
+    """Bugs fixed in December 2026."""
+
+    @staticmethod
+    def run_cli(sources, *args):
+        """(exit code, stdout, stderr) in a temp dir holding {name: bytes}."""
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp, \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            for name, src in sources.items():
+                with open(os.path.join(tmp, name), "wb") as fh:
+                    fh.write(src)
+            os.chdir(tmp)
+            try:
+                code = main([*args, "--no-color"])
+            finally:
+                os.chdir(cwd)
+        return code, out.getvalue(), err.getvalue()
+
+    BAD = b"def migrate(env):\n    env['a.b'].search([])\n"
+
+    def test_missing_or_broken_file_exits_2(self):
+        for sources, path in (({}, "typo"), ({"a.py": b"def"}, "a.py"),
+                              ({"a.py": b"x = 1\0"}, "a.py")):
+            code, _out, err = self.run_cli(sources, path)
+            self.assertEqual(code, 2)
+            self.assertIn(path, err)
+
+    def test_bom_and_coding_cookie(self):
+        for src in (b"\xef\xbb\xbf" + self.BAD,
+                    b"# coding: latin-1\nX = '\xe9'\n" + self.BAD):
+            _code, out, err = self.run_cli({"a.py": src}, ".")
+            self.assertIn("SD201", out)
+            self.assertEqual(err, "")
+
+    def test_overlapping_paths_and_excluded_files(self):
+        _code, out, _err = self.run_cli({"a.py": self.BAD}, ".", "a.py", ".")
+        self.assertEqual(out.count("SD201"), 1)
+        _code, out, _err = self.run_cli(
+            {"a.py": self.BAD}, "a.py", "--exclude", "a.py")
+        self.assertNotIn("SD201", out)
+
+    def test_column_after_non_ascii_text(self):
+        _code, out, _err = self.run_cli({
+            "a.py": "def f(env):\n    x = 'éé'; env['a'].search([])\n".encode(),
+        }, ".")
+        self.assertIn("a.py:2:15 SD201", out)
+
+    def test_noqa_with_explanation_or_spaces(self):
+        for comment in ("SD201 known small table", "SD101 SD201"):
+            findings, n = lint_model(f"""
+                def f(self):
+                    return self.search([])  # noqa: {comment}
+            """)
+            self.assertEqual((codes(findings), n), ([], 1))
+
+    def test_context_copy_is_not_a_record_copy(self):
+        findings, _ = lint_model("""
+            def f(self):
+                for ticket in self:
+                    print(ticket._context.copy())
+        """)
+        self.assertEqual(codes(findings), [])
+        findings, _ = lint_model("""
+            def f(self):
+                for ticket in self:
+                    ticket._origin.copy()
+        """)
+        self.assertEqual(codes(findings), ["SD102"])
+
+    def test_else_of_a_loop_runs_once(self):
+        for loop in ("for x in self", "while self.name"):
+            findings, _ = lint_model(f"""
+                def f(self):
+                    {loop}:
+                        pass
+                    else:
+                        self.search([("name", "=", "a")])
+            """)
+            self.assertEqual(codes(findings), [])
+
+    def test_second_iterable_of_a_comprehension_is_in_the_loop(self):
+        findings, _ = lint_model("""
+            def f(self):
+                return [y for x in self.search([("name", "=", "a")])
+                        for y in self.search([("name", "=", x.name)])]
+        """)
+        self.assertEqual([(f.code, f.line) for f in findings], [("SD101", 13)])
+
+    @staticmethod
+    def _search(declaration, domain):
+        return codes(lint_model(f"""
+            code = fields.Char()
+            {declaration}
+
+            def f(self, a):
+                return self.search({domain})
+        """)[0])
+
+    def test_columns_served_by_an_index(self):
+        code = '[("code", "=", a)]'
+        both = '[("partner_id", "=", a), ("code", "=", a)]'
+        composite = "_u = models.Constraint('UNIQUE (partner_id, code)')"
+        self.assertEqual(self._search("", code), ["SD302"])
+        self.assertEqual(self._search(composite, code), ["SD302"])
+        self.assertEqual(self._search(composite, both), [])
+        for declaration in (
+                "_sql_constraints = [('u', 'unique(code)', 'Taken')]",
+                "_u = models.Constraint('UNIQUE (code, partner_id)')",
+                "_i = models.Index('(code) WHERE code IS NOT NULL')"):
+            self.assertEqual(self._search(declaration, code), [])
+        self.assertEqual(self._search(
+            "_i = models.Index('(lower(code))')", code), ["SD302"])
+
+    def test_noqa_on_one_search_does_not_hide_the_next(self):
+        body = """
+            code = fields.Char()
+
+            def f(self, a):
+                self.search([("code", "=", a)])  # noqa: SD302
+
+            def g(self, a):
+                self.search([("code", "=", a)]){noqa}
+        """
+        findings, n = lint_model(body.format(noqa=""))
+        self.assertEqual((codes(findings), n), (["SD302"], 1))
+        findings, n = lint_model(body.format(noqa="  # noqa: SD302"))
+        self.assertEqual((codes(findings), n), ([], 2))
+
+    def test_field_of_an_inherits_parent(self):
+        for index, expected in (("", ["SD302"]), ("index=True", [])):
+            findings, _ = lint_sources({"models.py": HEADER + f"""
+class Template(models.Model):
+    _name = "my.template"
+    code = fields.Char({index})
+
+
+class Product(models.Model):
+    _name = "my.product"
+    _inherits = {{"my.template": "tmpl_id"}}
+    tmpl_id = fields.Many2one("my.template", index=True)
+
+    def f(self, a):
+        return self.search([("code", "=", a)])
+"""})
+            self.assertEqual(codes(findings), expected)
+
+
+class RatingTests(unittest.TestCase):
+    """Gravity and solvability."""
+
+    def rate(self, body, code, base="Model", path="models.py"):
+        src = HEADER + (f"class Ticket(models.{base}):\n"
+                        '    _name = "my.ticket"\n'
+                        "    name = fields.Char(index=True)\n\n"
+                        + textwrap.indent(textwrap.dedent(body), "    "))
+        with tempfile.TemporaryDirectory() as tmp:
+            full = os.path.join(tmp, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "w", encoding="utf-8") as fh:
+                fh.write(src)
+            [found] = [f for f in lint([tmp], [], Config())[0]
+                       if f.code == code]
+        return found.gravity, found.solvability, found.priority
+
+    LOOP = """
+        def {name}(self, vals):
+            for x in self:
+                self.search([("name", "{op}", x.name)])
+    """
+
+    def test_context_moves_gravity(self):
+        run = self.LOOP.format(name="run", op="=")
+        self.assertEqual(self.rate(run, "SD101"), (4, 4, "fix now"))
+        self.assertEqual(self.rate(
+            self.LOOP.format(name="write", op="="), "SD104")[0], 5)
+        self.assertEqual(self.rate(run, "SD101", base="TransientModel"),
+                         (2, 4, "quick win"))
+        self.assertEqual(self.rate(
+            run, "SD101", path="migrations/1.0/post.py")[0], 2)
+        self.assertEqual(self.rate("""
+            def run(self):
+                for x in self:
+                    for y in x:
+                        self.search([("name", "=", y.name)])
+        """, "SD101")[0], 5)
+
+    def test_solvability_follows_the_query(self):
+        self.assertEqual(self.rate(
+            self.LOOP.format(name="run", op=">"), "SD101"), (4, 3, "plan"))
+        self.assertEqual(self.rate("""
+            def run(self):
+                for x in self:
+                    self.env["ir.sequence"].next_by_code("a")
+        """, "SD101"), (4, 1, "plan"))
+
+    def test_write_in_a_loop_is_milder_than_create(self):
+        for call, severity, gravity in (
+                ("x.write({'name': 'a'})", "warning", 3),
+                ("self.create({'name': 'a'})", "error", 4)):
+            findings, _ = lint_model(f"""
+                def f(self):
+                    for x in self:
+                        {call}
+            """)
+            [found] = [f for f in findings if f.code == "SD102"]
+            self.assertEqual((found.severity, found.gravity),
+                             (severity, gravity))
+
+    def test_output_is_sorted_by_gravity(self):
+        body = HEADER.encode() + b"""class Ticket(models.Model):
+    _name = "my.ticket"
+
+    def f(self):
+        len(self.search([("id", ">", 1)]))
+        for x in self:
+            self.search([("id", "=", x.id)])
+"""
+        _code, out, _err = ReviewFixTests.run_cli({"a.py": body}, ".")
+        self.assertLess(out.index("G4 S4"), out.index("G2 S5"))
+        self.assertIn("1 fix now, 1 quick win", out)
+        _code, out, _err = ReviewFixTests.run_cli(
+            {"a.py": body}, ".", "--format", "json")
+        self.assertEqual({f["priority"] for f in json.loads(out)["findings"]},
+                         {"fix now", "quick win"})
+
+
+class CatalogueBacklogTests(unittest.TestCase):
+    """SD108-110, SD210-217, SD306, SD405, SD503-504, SD603-605, SD7xx."""
+
+    def check(self, code, bad, clean=()):
+        """`bad` bodies raise the code, `clean` ones do not."""
+        for bodies, expected in ((bad, True), (clean, False)):
+            for body in bodies:
+                src = HEADER + (
+                    "class Order(models.Model):\n"
+                    '    _name = "my.order"\n'
+                    "    name = fields.Char(index=True)\n"
+                    '    line_ids = fields.One2many("my.order", "parent_id")\n'
+                    '    parent_id = fields.Many2one("my.order", index=True)\n'
+                    + textwrap.indent(textwrap.dedent(body), "    "))
+                with self.subTest(code=code, body=body):
+                    found = codes(lint_sources({"models.py": src})[0])
+                    self.assertEqual(code in found, expected, found)
+
+    @staticmethod
+    def loop(*lines, over="self", name="run"):
+        return (f"\ndef {name}(self, ids, vals_list):\n    seen = self.browse()\n"
+                f"    for x in {over}:\n"
+                + "".join(f"        {line}\n" for line in lines))
+
+    def test_sd108_browse_in_loop(self):
+        self.check("SD108", [
+            self.loop("print(self.browse(x).name)", over="ids"),
+            self.loop("order = self.sudo().browse(x['order_id'])",
+                      "print(order.name)", over="vals_list"),
+        ], [
+            self.loop("print(self.browse(x).with_prefetch(ids).name)",
+                      over="ids"),
+            self.loop("print(self.browse(x).id)", over="ids"),
+            self.loop("print(self.browse(x['order_ids']).name)",
+                      over="vals_list"),
+            self.loop("print(self.browse(ids[x:x + 100]).name)", over="ids"),
+            self.loop("print(x.name)", over="self.browse(ids)"),
+        ])
+
+    def test_sd109_sd110_messages_and_reports(self):
+        self.check("SD109", [self.loop("x.message_post(body='a')")],
+                   ["\ndef run(self):\n    self.message_post(body='a')\n"])
+        report = "self.env['ir.actions.report']._render_qweb_pdf('a', {})"
+        self.check("SD110", [self.loop(report.format("x.ids"))],
+                   [f"\ndef run(self):\n    {report.format('self.ids')}\n"])
+
+    def test_sd210_write_after_create(self):
+        body = """
+            def run(self):
+                order = self.create({{"name": "a"}})
+                {then}
+        """
+        self.check("SD210", [body.format(then='order.write({"name": "b"})')],
+                   [body.format(then='self.write({"name": "b"})')])
+
+    def test_sd211_union(self):
+        self.check("SD211", [self.loop("seen |= x"), self.loop("seen += x")],
+                   [self.loop("ids += [x.id]"),
+                    "\ndef run(self, other):\n    self |= self.parent_id\n"])
+
+    def test_sd212_membership(self):
+        self.check("SD212", [
+            self.loop("print(x in seen)"),
+            self.loop("print(x.parent_id not in seen)"),
+        ], [
+            self.loop("print(x.id in ids)"),
+            self.loop("print(x in x.line_ids)"),
+            self.loop("print(x.line_ids.filtered("
+                      "lambda l: x in l.line_ids))"),
+        ])
+
+    def test_sd213_offset(self):
+        search = "self.search([('id', '>', 1)], offset={}, limit=10)"
+        self.check("SD213", [self.loop(search.format("x"), over="range(9)")],
+                   [self.loop(search.format("x['offset']"), over="vals_list"),
+                    f"\ndef run(self, x):\n    {search.format('x')}\n"])
+
+    def test_sd214_cron_progress(self):
+        write = "x.write({'name': 'a'})"
+        self.check("SD214", [self.loop(write, name="_cron_run")], [
+            self.loop(write),
+            self.loop(write, "self.env['ir.cron']._commit_progress(1)",
+                      name="_cron_run")])
+
+    def test_sd215_to_sd217_caches(self):
+        clear = "\ndef {}(self):\n    self.env.registry.clear_cache()\n"
+        self.check("SD215", [clear.format("action_done")],
+                   [clear.format("write")])
+        param = """
+            def run(self):
+                self.env["ir.config_parameter"].sudo().{}
+        """
+        self.check("SD216", [param.format("set_param('a', 1)")],
+                   [param.format("get_param('a')")])
+        cached = "\n@tools.ormcache('{}')\ndef run(self):\n    return 1\n"
+        self.check("SD217", [cached.format("self.ids")],
+                   [cached.format("self.id")])
+
+    def test_sd216_settings_are_expected_to_set_params(self):
+        findings, _ = lint_sources({"models.py": HEADER + """
+class Settings(models.TransientModel):
+    _inherit = "res.config.settings"
+
+    def set_values(self):
+        self.env["ir.config_parameter"].set_param("a", 1)
+"""})
+        self.assertEqual(codes(findings), [])
+
+    def test_sd306_child_of(self):
+        body = """
+            {}
+
+            def run(self):
+                self.search([("{}", "child_of", self.ids)])
+        """
+        self.check("SD306", [body.format("", "id"),
+                             body.format("", "parent_id")],
+                   [body.format("_parent_store = True", "id")])
+
+    def test_sd306_unknown_options_of_an_extended_model(self):
+        findings, _ = lint_sources({"models.py": HEADER + """
+class Partner(models.Model):
+    _inherit = "res.partner"
+
+    def run(self):
+        self.search([("id", "child_of", self.ids)])
+"""})
+        self.assertEqual(codes(findings), [])
+
+    def test_sd405_image(self):
+        self.check("SD405", [
+            "\npicture = fields.Image()\n",
+            "\npicture = fields.Image(compute='_c', store=True, "
+            "readonly=False)\n",
+        ], [
+            "\npicture = fields.Image(max_width=512, max_height=512)\n",
+            "\npicture = fields.Image(related='parent_id.picture')\n",
+            "\npicture = fields.Image(compute='_c', store=True)\n",
+        ])
+
+    def test_sd503_request_after_write(self):
+        body = "\ndef run(self):\n    {}\n    {}\n"
+        write = "self.write({'name': 'a'})"
+        call = "requests.get('http://x', timeout=5)"
+        self.check("SD503", [body.format(write, call)],
+                   [body.format(call, write)])
+
+    def test_sd504_sleep(self):
+        self.check("SD504", ["\ndef run(self):\n    time.sleep(1)\n"],
+                   ["\ndef run(self):\n    time.time()\n"])
+
+    def test_sd7_raw_sql(self):
+        def run(sql):
+            return f"\ndef run(self):\n    self.env.cr.execute({sql!r})\n"
+
+        self.check("SD701", [
+            run("SELECT * FROM sale_order"),
+            "\ndef run(self):\n"
+            "    self.env.cr.execute(f'SELECT * FROM {self._table}')\n",
+        ], [
+            run("SELECT count(*) FROM sale_order"),
+            run("SELECT * FROM (SELECT id FROM sale_order) AS a"),
+            run("WITH a AS (SELECT id FROM sale_order) SELECT * FROM a"),
+            run("SELECT 1 WHERE EXISTS (SELECT * FROM sale_order)"),
+            '\ndef run(self):\n    """SELECT * FROM sale_order"""\n',
+        ])
+        self.check("SD702", [
+            run("SELECT id FROM a WHERE id NOT IN (SELECT a_id FROM b)"),
+        ], [run("SELECT id FROM a WHERE id NOT IN (1, 2)")])
+        self.check("SD703", [
+            run("SELECT id FROM a WHERE lower(name) = %s"),
+            run("SELECT id FROM a WHERE x = 1 AND date::date >= %s"),
+        ], [
+            run("SELECT lower(name) FROM a WHERE name = lower(%s)"),
+            run("SELECT CASE WHEN x AND lower(name) = 'b' THEN 1 END FROM a"),
+        ])
+        self.check("SD704", [run("LOCK TABLE a IN EXCLUSIVE MODE")])
+        self.check("SD705", [run("SELECT id FROM a FOR UPDATE")],
+                   [run("SELECT id FROM a FOR UPDATE NOWAIT"),
+                    run("SELECT id FROM a FOR NO KEY UPDATE SKIP LOCKED")])
+
+    def lint_xml(self, xml):
+        return codes(lint_sources({
+            "models.py": HEADER + """
+class Order(models.Model):
+    _name = "my.order"
+    line_ids = fields.One2many("my.line", "order_id")
+""", "data.xml": f"<odoo>{xml}</odoo>"})[0])
+
+    def test_sd603_query_in_a_template_loop(self):
+        search = "env['a'].search([])"
+        self.assertEqual(self.lint_xml(
+            f'<t t-foreach="docs" t-as="d"><t t-set="x" t-value="{search}"/>'
+            "</t>"), ["SD603"])
+        # evaluated once
+        self.assertEqual(self.lint_xml(
+            f'<t t-foreach="{search}" t-as="d"><p t-out="d"/></t>'), [])
+
+    def test_sd604_x2many_in_a_list(self):
+        view = """
+            <record id="v" model="ir.ui.view">
+                <field name="model">my.order</field>
+                <field name="arch" type="xml">
+                    <{kind}><field name="line_ids" {attrs}/></{kind}>
+                </field>
+            </record>
+        """
+        for kind, attrs, expected in (
+                ("list", "", ["SD604"]), ("form", "", []),
+                ("list", 'column_invisible="1"', [])):
+            self.assertEqual(self.lint_xml(
+                view.format(kind=kind, attrs=attrs)), expected)
+
+    def test_sd605_gapless_sequence(self):
+        for value, expected in (("no_gap", ["SD605"]), ("standard", [])):
+            self.assertEqual(self.lint_xml(
+                '<record id="s" model="ir.sequence">'
+                f'<field name="implementation">{value}</field></record>'),
+                expected)
+
+
 class ScoreDiscoveryTests(unittest.TestCase):
     """`perf-lint score model.method` finds the addons on its own."""
 

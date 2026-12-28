@@ -4,7 +4,6 @@ from __future__ import annotations
 import fnmatch
 import importlib.util
 import os
-import re
 import sys
 from typing import Iterable, Iterator
 
@@ -14,12 +13,13 @@ from .context import (
 from .datafiles import load_data_file
 from .model import Finding, ModuleCtx, Project
 from .parsing import analyze_file
-from .registry import CHECKERS
+from .rating import adjust
+from .registry import CHECKERS, suppressed
 from .scanner import scan_module
 
 
 #: checks reading XML/CSV files, which are only parsed for them
-DATA_CODES = ("SD601", "SD602")
+DATA_CODES = ("SD601", "SD602", "SD603", "SD604", "SD605")
 
 
 class Config:
@@ -37,31 +37,26 @@ class Config:
         return not any(code.startswith(p) for p in self.ignore)
 
 
-NOQA_RE = re.compile(r"#\s*noqa(?::\s*(?P<codes>[A-Z0-9, ]+))?", re.I)
-
-
-def suppressed(finding: Finding, lines: list[str]) -> bool:
-    """A noqa on ANY physical line of the flagged node suppresses it."""
-    last = max(finding.end_line, finding.line)
-    for lineno in range(finding.line, min(last, len(lines)) + 1):
-        m = NOQA_RE.search(lines[lineno - 1])
-        if not m:
-            continue
-        codes = m.group("codes")
-        if not codes:
-            return True  # bare noqa
-        if finding.code in {c.strip().upper() for c in codes.split(",")}:
-            return True
-    return False
-
-
-def iter_py_files(paths: Iterable[str],
-                  excludes: list[str]) -> Iterator[str]:
-    return iter_files(paths, excludes, (".py",))
+def iter_py_files(paths: Iterable[str], excludes: list[str],
+                  errors: list[str] | None = None) -> Iterator[str]:
+    return iter_files(paths, excludes, (".py",), errors)
 
 
 def iter_files(paths: Iterable[str], excludes: list[str],
-               suffixes: tuple[str, ...]) -> Iterator[str]:
+               suffixes: tuple[str, ...],
+               errors: list[str] | None = None) -> Iterator[str]:
+    """Each file once, even when the paths overlap."""
+    seen: set[str] = set()
+    for path in _walk(paths, suffixes, [] if errors is None else errors):
+        real = os.path.realpath(path)
+        if real not in seen and not any(
+                fnmatch.fnmatch(path, pat) or pat in path for pat in excludes):
+            seen.add(real)
+            yield path
+
+
+def _walk(paths: Iterable[str], suffixes: tuple[str, ...],
+          errors: list[str]) -> Iterator[str]:
     skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv"}
     if ".py" not in suffixes:
         skip_dirs.add("static")  # client-side templates, not data
@@ -75,17 +70,13 @@ def iter_files(paths: Iterable[str], excludes: list[str],
                 continue  # reported once is enough
             print(f"perf_lint: no such file or directory: {path}",
                   file=sys.stderr)
+            errors.append(path)
             continue
         for root, dirs, files in os.walk(path):
             dirs[:] = [d for d in dirs if d not in skip_dirs]
             for fn in sorted(files):
-                if not fn.endswith(suffixes):
-                    continue
-                full = os.path.join(root, fn)
-                if any(fnmatch.fnmatch(full, pat) or pat in full
-                       for pat in excludes):
-                    continue
-                yield full
+                if fn.endswith(suffixes):
+                    yield os.path.join(root, fn)
 
 
 def load_plugin(path: str) -> None:
@@ -128,8 +119,8 @@ def analyze(
     context tree is. Returns (project, findings, n_suppressed)."""
     project = Project()
     modules: list[ModuleCtx] = []
-    for path in iter_py_files(paths, excludes):
-        mod = analyze_file(path)
+    for path in iter_py_files(paths, excludes, project.errors):
+        mod = analyze_file(path, project.errors)
         if mod:
             modules.append(mod)
     seen = {m.path for m in modules}
@@ -144,7 +135,7 @@ def analyze(
             if path in seen:  # lint target, or overlapping context dirs
                 continue
             seen.add(path)
-            ctx = analyze_file(path)
+            ctx = analyze_file(path, [])
             if ctx:
                 ctx.is_context = True
                 context.append(ctx)
@@ -158,12 +149,13 @@ def analyze(
 
     if any(cfg.enabled(code) for code in DATA_CODES):
         for path in iter_files(paths, excludes, (".xml", ".csv")):
-            data = load_data_file(path)
+            data = load_data_file(path, project.errors)
             if data:
                 project.data_files.append(data)
 
     findings: list[Finding] = []
     n_suppressed = 0
+    mod_by_path = {m.path: m for m in modules}
     lines_by_path = {m.path: m.lines for m in modules}
     lines_by_path.update((d.path, d.lines) for d in project.data_files)
     for checker in CHECKERS:
@@ -179,6 +171,8 @@ def analyze(
             if suppressed(f, lines_by_path[f.path]):
                 n_suppressed += 1
                 continue
+            if f.path in mod_by_path:
+                adjust(f, mod_by_path[f.path], project)
             findings.append(f)
 
     findings.sort(key=lambda f: f.sort_key())
