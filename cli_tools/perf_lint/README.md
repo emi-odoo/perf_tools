@@ -85,6 +85,72 @@ When no manifest exists in or above the targets, the whole context tree
 is parsed instead: a full crawl beats silently losing the registry.
 Manifests are read with `ast.literal_eval` — never executed.
 
+### For AI agents
+
+Everything needed to find a problem, fix it and check the fix. Pass
+`--format json` or `--json`, and read stdout only: warnings go to stderr.
+
+| Question | Command |
+|----------|---------|
+| What is wrong in this addon? | `perf-lint my_addon/ --format json` |
+| Which methods cost the most, and which lines cause it? | `perf-lint score my_addon/ --top 0 --format json` |
+| Why is this method expensive? | `perf-lint score sale.order.action_confirm my_addon/ --format json` |
+| What does writing this field trigger? | `perf-lint score sale.order.write my_addon/ --fields state --format json` |
+| Only the numbers, to compare before and after | `perf-lint score my_addon/ --json` |
+| What does SD101 mean, and how is it fixed? | `perf-lint --explain SD101` |
+
+**Steps**
+
+1. List the lines worth fixing:
+
+   ```bash
+   perf-lint score my_addon/ --top 0 --format json | jq -c '.[]
+     | {method, score, fixes: [.top[] | select(.gain > 0)
+         | {path, line, gain, solvability}]} | select(.fixes != [])'
+   ```
+
+2. Take the highest `score` with a high `gain` and a `solvability` of 4 or 5.
+   One line can appear under many methods: fixing it improves all of them.
+3. Get the `code` of that line from `perf-lint my_addon/ --format json`, then
+   run `--explain` on it. Read the code around the line before changing it.
+4. Run the same `score` command again: the score should drop to about `after`.
+
+**Fields**
+
+| Where | Field | Meaning |
+|-------|-------|---------|
+| finding | `gravity` | 1-5, 5 costs the most if left alone |
+| finding, cost | `solvability` | 1-5, 5 is the easiest to fix; `null` on a cost without a finding |
+| finding | `priority` | `fix now`, `plan`, `quick win` or `low` |
+| method | `score` | 1 per query, x10 for each loop around it |
+| method | `solvable` | % of the score that the easy fixes (solvability 4-5) remove |
+| method | `after` | score left once the easy fixes are done |
+| method | `easy_fixes` | how many easy fixes there are |
+| cost | `cost` | its part of the score |
+| cost | `gain` | % of the method's score that fixing it alone removes |
+| cost | `after` | its cost once fixed |
+| cost | `chain` | the calls from the method to the line |
+
+**Shape of the output**
+
+- `perf-lint --format json`: `{"findings": [...], "suppressed": N}`.
+- `score my_addon/ --format json`: a list of methods, their costs in `top`.
+- `score model.method --format json`: one object, its costs in `groups[].top`.
+  `write`, `web_save` and `web_save_multi` without `--fields` give a list
+  instead, one entry per field. Several methods give `{"model.method": result}`.
+- Only the three biggest costs are listed, per method or per group.
+
+**Do not conclude too much**
+
+- `solvable: 0` means that no easy fix was found, not that there is none.
+- A cost with `loops` above 0 and no `solvability` is often a clean helper
+  called in a loop: a real N+1 that no finding reports. Follow its `chain`.
+- `gain` is a share of the score, not of the time. Never report it as a
+  speedup: measure that with Odoo's profiler.
+- Plain linting exits with 1 when it finds something: that is not a failure.
+  2 is an error. `score` exits with 0, or 2 for an unknown method or field.
+- Do not add `# noqa` to lower a score: it only hides the cost.
+
 ### Options
 
 | Flag | Meaning |
@@ -100,6 +166,16 @@ Manifests are read with `ast.literal_eval` — never executed.
 | `--list-checks` | table of all checks with their enabled state under the current `--select`/`--ignore` |
 | `--explain CODE` | long what/why/fix description of one check |
 | `--no-color` | disable ANSI colors (auto-disabled when stdout is not a tty) |
+
+`perf-lint score` takes `--select`, `--ignore`, `--exclude`, `--addons-path`,
+`--plugin`, `--format` and `--no-color` too, plus:
+
+| Flag | Meaning |
+|------|---------|
+| `MODEL.METHOD[,...]` before the paths | explain these methods, ORM side effects included, instead of ranking all of them |
+| `--fields NAMES` | with `MODEL.METHOD`: comma-separated fields read or written |
+| `--top N` | methods (or fields) to show, 0 for all (default 20, or all with `--json`) |
+| `--json` | only `{"model.method": {"score": integer, "solvable": percent}}`; not the same as `--format json`, which has the details |
 
 `.git`, `__pycache__`, `node_modules`, `.venv` and `venv` directories are
 always skipped. Unparseable files and nonexistent paths are reported to
