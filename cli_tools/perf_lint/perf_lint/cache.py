@@ -14,14 +14,15 @@ import os
 import pickle
 import sys
 import tempfile
+import zlib
 from typing import Any, Iterable
 
 from .flow import FlowGraph
 from .model import ModuleCtx, Project
 from .runner import Config, analyze, iter_files, iter_py_files
 
-#: a graph is about 5 MB, the dependencies 10
-MAX_FILES = 20
+#: about 1 MB each, for an addon like sale
+MAX_FILES = 200
 
 
 def graph(paths: list[str], excludes: list[str], cfg: Config,
@@ -112,7 +113,7 @@ def _path(key: str) -> str:
 def _load(key: str) -> Any:
     try:
         with open(_path(key), "rb") as fh:
-            result = pickle.load(fh)
+            result = pickle.loads(zlib.decompress(fh.read()))
         os.utime(_path(key))  # the least recently used are deleted
         return result
     except Exception:  # missing or damaged, in many ways: compute it again
@@ -122,7 +123,8 @@ def _load(key: str) -> Any:
 def _save(key: str, value: Any) -> None:
     folder = os.path.dirname(_path(key))
     try:
-        data = pickle.dumps(value, pickle.HIGHEST_PROTOCOL)
+        data = zlib.compress(
+            pickle.dumps(value, pickle.HIGHEST_PROTOCOL), level=1)
         # private: loading a pickle written by someone else runs their code
         os.makedirs(folder, mode=0o700, exist_ok=True)
         # renamed once complete: another run may be reading it
