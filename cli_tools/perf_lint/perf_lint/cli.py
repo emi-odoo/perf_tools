@@ -6,13 +6,14 @@ import json
 import os
 import re
 import sys
+from typing import Any
 
 from .context import declared_addons_paths, index_addons, target_addon_dirs
 from .constants import SEVERITIES, SEV_RANK
 from .flow import WRITES, FlowGraph, UnknownTarget
 from .output import (
-    explain, list_checks, render_field_ranking, render_flow,
-    render_json, render_scores, render_text,
+    explain, list_checks, render_json, render_scores, render_targets,
+    render_text,
 )
 from .runner import Config, analyze, load_plugin
 from .score import score_methods
@@ -82,30 +83,45 @@ def _context(args: argparse.Namespace) -> list[str]:
             for p in chunk.split(",") if p.strip()]
 
 
-def _score_target(target: str, args: argparse.Namespace,
-                  graph: FlowGraph) -> int:
-    model, _dot, method = target.rpartition(".")
+def _score_targets(targets: list[str], args: argparse.Namespace,
+                   graph: FlowGraph) -> int:
     fields = [f.strip() for f in (args.fields or "").split(",")
               if f.strip()] or None
+    split = {t: t.rpartition(".")[::2] for t in targets}
     try:
-        graph.check_target(model, method, fields)
+        for model, method in split.values():
+            graph.check_target(model, method, fields)
     except UnknownTarget as exc:
         print(f"perf_lint: {exc}", file=sys.stderr)
         return 2
-    if method in WRITES and method != "create" and not fields:
-        rows = graph.rank_fields(model, method)
-        shown = rows[:args.top or None]
-        if args.format == "json":
-            print(json.dumps(shown, indent=2))
-        else:
-            render_field_ranking(target, shown, len(rows))
-        return 0
-    flow = graph.explain(model, method, fields)
+    top = args.top or None
+    results: dict[str, Any] = {
+        target: graph.rank_fields(model, method)
+        if method in WRITES and method != "create" and not fields
+        else graph.explain(model, method, fields)
+        for target, (model, method) in split.items()}
     if args.format == "json":
-        print(json.dumps(flow, indent=2))
+        shown = {target: result[:top] if isinstance(result, list) else result
+                 for target, result in results.items()}
+        # one method: its result alone
+        print(json.dumps(shown if len(shown) > 1 else shown[targets[0]],
+                         indent=2))
     else:
-        render_flow(flow, sys.stdout.isatty() and not args.no_color)
+        render_targets(results, top,
+                       sys.stdout.isatty() and not args.no_color)
     return 0
+
+
+def _pop_targets(paths: list[str]) -> list[str]:
+    """Take the leading a.b.method[,c.d.method] arguments out of `paths`."""
+    targets: dict[str, None] = {}
+    while paths and not os.path.exists(paths[0]):
+        names = [n.strip() for n in paths[0].split(",") if n.strip()]
+        if not names or not all(map(TARGET_RE.fullmatch, names)):
+            break
+        targets.update(dict.fromkeys(names))
+        del paths[0]
+    return list(targets)
 
 
 def _named_addons(paths: list[str], context: list[str],
@@ -125,8 +141,8 @@ def score_main(argv: list[str]) -> int:
         prog="perf_lint score",
         description="Rank methods by their own cost plus that of the methods "
                     "they call, multiplied by 10 per loop crossed. With a "
-                    "model.method before the paths, explain that one, ORM "
-                    "side effects included.")
+                    "model.method (or several, comma-separated) before "
+                    "the paths, explain those, ORM side effects included.")
     _add_common(parser)
     parser.add_argument("--top", type=int, default=20, metavar="N",
                         help="methods to show, 0 for all (default: 20)")
@@ -134,11 +150,9 @@ def score_main(argv: list[str]) -> int:
                         help="with model.method: comma-separated fields read "
                              "or written")
     args = parser.parse_intermixed_args(argv)
-    target = None
-    if TARGET_RE.fullmatch(args.paths[0]) and not os.path.exists(args.paths[0]):
-        target = args.paths.pop(0)
-        args.paths = args.paths or ["."]
-    elif args.fields:
+    targets = _pop_targets(args.paths)
+    args.paths = args.paths or ["."]
+    if args.fields and not targets:
         parser.error("--fields needs a model.method")
     context = _context(args) or declared_addons_paths([*args.paths, "."])
     if not context:
@@ -146,12 +160,12 @@ def score_main(argv: list[str]) -> int:
               "in an odoo.conf or .odoorc here or above): dependencies are "
               "not counted", file=sys.stderr)
     args.paths = _named_addons(args.paths, context, parser)
-    if target:  # from my_addon/models, the rest of my_addon counts too
+    if targets:  # from my_addon/models, the rest of my_addon counts too
         args.paths = sorted(target_addon_dirs(args.paths)) or args.paths
     project, findings, _n = analyze(
         args.paths, args.exclude, _config(args), context, auto_install=True)
-    if target:
-        return _score_target(target, args, FlowGraph(project, findings))
+    if targets:
+        return _score_targets(targets, args, FlowGraph(project, findings))
     scores = score_methods(project, findings)
     shown = scores[:args.top or None]
     if args.format == "json":

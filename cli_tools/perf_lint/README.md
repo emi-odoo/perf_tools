@@ -171,13 +171,14 @@ each loop crossed on the way** (up to ×1000). A clean helper running one
 `search()` and a clean loop calling it have no finding, but score 10:
 
 ```
-  SCORE    OWN  METHOD
-     10      0  my.order.confirm  models/order.py:12
-            10  my.order._helper > search() in 1 loop(s)  models/order.py:20
+my.order.confirm  score 10, own code 0  models/order.py:12
+    10  search() in a loop  models/order.py:20
+        via my.order._helper
 ```
 
-`OWN` is the method alone; the lines below it are its three biggest costs
-and the calls that lead there. A query, write or flush costs 1; any other
+`own code` is the method alone; the lines below it are its three biggest
+costs, each with the calls that lead there (`via`, where `.name` is a method of
+the same model as the one before). A query, write or flush costs 1; any other
 finding adds 1 (info), 3 (warning) or 10 (error).
 
 - All overrides of a method are merged, since they all run.
@@ -198,6 +199,7 @@ perf-lint score sale.order.write                 # which field is expensive to w
 perf-lint score sale.order.write --fields state
 perf-lint score sale.order.web_search_read --fields name,partner_id
 perf-lint score sale.order.action_confirm        # any method
+perf-lint score sale.order.write,sale.order.create        # several at once
 perf-lint score sale.order.write sale_stock      # with this addon instead
 ```
 
@@ -238,7 +240,46 @@ a visible call, grouped by reason:
   listed at the end: a low score with many of them proves little.
 - Not covered: `onchange`, `web_read_group`, access rules, Studio fields.
 
-An unknown model, method or field exits with code 2.
+Reading the output, for `sale.order.write --fields state`:
+
+```
+sale.order.write (state)  score 218
+
+   217  own code (100%): the method, its overrides and all they call
+       100  create() in 2 nested loops  mail/models/mail_thread.py:3077
+            via mail.thread.write > ._message_auto_subscribe > ...
+       ...
+     1  recompute (<1%): stored fields that depend on what is written
+```
+
+Start with the biggest group, then its first line: that is the query to look
+at, and `via` is how the method gets there. Here `state` itself costs 1; the
+rest is paid by any `write`. Without `--fields`, the `ADDS` column of the table
+shows that difference for every field:
+
+```
+Writing any field costs at least 217; ADDS is what the field itself is responsible for.
+
+   SCORE   ADDS  FIELD                 BESIDES OWN CODE
+     364   +147  message_partner_ids   inverse 160
+     354   +137  company_id            constraints 100, recompute 33, record lookup 4
+```
+
+Read `ADDS` first: it tells which fields are worth optimising. Then:
+
+- **Compare, do not count.** Every loop is taken as 10 iterations and every
+  `if` as true: `sale.order.action_confirm` scores 4367, mostly for a
+  confirmation email that is not always sent.
+- **Check "Not counted"** at the end. The more it lists, the less a low score
+  proves.
+- **Confirm with Odoo's profiler** before a big change: the scores were not
+  compared with real query counts yet.
+
+Several methods, separated by commas, start with a table of their scores.
+`--fields` then applies to all of them. In JSON, one method gives its result
+alone, several give `{"model.method": result}`.
+
+An unknown model, method or field exits with code 2, before any output.
 
 ### Exit codes
 

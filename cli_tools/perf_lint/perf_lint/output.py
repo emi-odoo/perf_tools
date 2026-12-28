@@ -1,9 +1,12 @@
 """Rendering: text/json reports, --list-checks, --explain."""
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import shutil
 import sys
+import textwrap
 from typing import TYPE_CHECKING, Any
 
 from .constants import SEVERITIES
@@ -14,6 +17,19 @@ if TYPE_CHECKING:
     from .runner import Config
 
 COLORS = {"error": "\033[31m", "warning": "\033[33m", "info": "\033[36m"}
+#: the groups of `perf-lint score model.method`
+WHY = {
+    "own code": "the method, its overrides and all they call",
+    "computes read": "computes of the unstored fields read",
+    "recompute": "stored fields that depend on what is written",
+    "record lookup": "searches to find the records to recompute",
+    "constraints": "@api.constrains on the fields written",
+    "inverse": "inverse methods of the fields written",
+    "defaults": "default values of the fields not given",
+    "ondelete checks": "@api.ondelete methods",
+}
+SCORE_LEGEND = ("Score: 1 per query, x10 for each loop around it. It ranks "
+                "code, it does not count real queries.")
 PRIORITIES = ("fix now", "plan", "quick win", "low")
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 
@@ -60,53 +76,124 @@ def render_json(findings: list[Finding], n_suppressed: int) -> None:
     }, indent=2))
 
 
+def _rest(score: int, costs: list[dict[str, Any]], indent: str) -> None:
+    rest = score - sum(t["cost"] for t in costs)
+    if rest:
+        print(f"{indent}{rest:>6}  the rest, in smaller parts")
+
+
 def render_scores(scores: list[dict[str, Any]], total: int,
                   color: bool) -> None:
-    def c(code: str, text: str) -> str:
-        return f"{code}{text}{RESET}" if color else text
-
-    print(f"{'SCORE':>7} {'OWN':>6}  METHOD")
     for s in scores:
-        print(f"{s['score']:>7} {s['own']:>6}  {c(BOLD, s['method'])}  "
-              f"{_display(s['path'])}:{s['line']}")
-        _render_costs(s["top"], 1, color)
-    print(f"\n{len(scores)} of {total} method(s) with a cost")
+        print(f"{_c(BOLD, s['method'], color)}  score {s['score']}, "
+              f"own code {s['own']}  {_display(s['path'])}:{s['line']}")
+        _render_costs(s["top"], s["method"], "", color)
+        _rest(s["score"], s["top"], "")
+        print()
+    print(f"{len(scores)} of {total} method(s) with a cost")
+    print(SCORE_LEGEND)
 
 
-def _render_costs(costs: list[dict[str, Any]], skip: int, color: bool) -> None:
-    for t in costs:
-        loops = f" in {t['loops']} loop(s)" if t["loops"] else ""
-        via = " > ".join(t["chain"][skip:] + [t["what"]])
-        where = f"  {_display(t['path'])}:{t['line']}" if t["path"] else ""
-        line = f"{t['cost']:>14}  {via}{loops}{where}"
-        print(f"{DIM}{line}{RESET}" if color else line)
+def _c(code: str, text: str, color: bool) -> str:
+    return f"{code}{text}{RESET}" if color else text
 
 
-def render_flow(flow: dict[str, Any], color: bool) -> None:
+def _short_chain(chain: list[str]) -> str:
+    """a.b.run > a.b.stop > c.go becomes a.b.run > .stop > c.go"""
+    steps, owner = [], ""
+    for step in chain:
+        model, dot, name = step.rpartition(".")
+        steps.append(f".{name}" if dot and model == owner else step)
+        owner = model
+    return " > ".join(steps)
+
+
+def _render_costs(costs: list[dict[str, Any]], root: str, indent: str,
+                  color: bool) -> None:
+    """The costs, those reached by the same calls together."""
+    for chain, group in itertools.groupby(costs, key=lambda t: t["chain"]):
+        for t in group:
+            loops = {0: "", 1: " in a loop"}.get(
+                t["loops"], f" in {t['loops']} nested loops")
+            where = (f"  {_display(t['path'])}:{t['line']}" if t["path"]
+                     else "  (the ORM itself)")
+            print(f"{indent}{t['cost']:>6}  "
+                  f"{_c(BOLD, t['what'] + loops, color)}{where}")
+        steps = chain[1:] if chain[:1] == [root] else chain
+        if steps:
+            margin = f"{indent}{'':>8}"
+            print(_c(DIM, textwrap.fill(
+                "via " + _short_chain(steps), max(
+                    60, shutil.get_terminal_size((100, 24)).columns),
+                initial_indent=margin, subsequent_indent=margin + "    ",
+                break_long_words=False, break_on_hyphens=False), color))
+
+
+def render_targets(results: dict[str, Any], top: int | None,
+                   color: bool) -> None:
+    """{model.method: a flow, or the ranking of its fields}"""
+    if len(results) > 1:
+        print(f"{'SCORE':>8}  METHOD")
+        for target, result in results.items():
+            if isinstance(result, dict):
+                print(f"{result['score']:>8}  {target}")
+            elif result:
+                print(f"{'<=' + str(result[0]['score']):>8}  {target}, "
+                      f"depending on the field written")
+            else:
+                print(f"{'-':>8}  {target}: no writable field")
+        print()
+    for target, result in results.items():
+        if isinstance(result, dict):
+            _render_flow(result, color)
+        else:
+            _render_field_ranking(target, result, top, color)
+        print()
+    print(SCORE_LEGEND)
+
+
+def _render_flow(flow: dict[str, Any], color: bool) -> None:
     fields = f" ({', '.join(flow['fields'])})" if flow["fields"] else ""
-    print(f"{flow['method']}{fields}  score {flow['score']}")
+    print(f"{_c(BOLD, flow['method'] + fields, color)}  "
+          f"score {flow['score']}")
     for group in flow["groups"]:
-        note = f"  {group['note']}" if group["note"] else ""
-        print(f"{group['score']:>7}  {group['why']}{note}")
-        _render_costs(group["top"], 0, color)
+        if not group["score"]:
+            continue
+        why = WHY.get(group["why"], "")
+        note = f" [{group['note']}]" if group["note"] else ""
+        share = group["score"] / flow["score"]
+        percent = f"{share:.0%}" if share >= 0.01 else "<1%"
+        print(f"\n{group['score']:>6}  {_c(BOLD, group['why'], color)}"
+              f" ({percent}): {why}{note}")
+        _render_costs(group["top"], flow["method"], "    ", color)
+        _rest(group["score"], group["top"], "    ")
     unresolved = flow["unresolved"]
+    if unresolved["writes"] or unresolved["depends"]:
+        print("\nNot counted, so the real cost may be higher:")
     if unresolved["writes"]:
-        print(f"not followed: {unresolved['writes']} write()/create() call(s) "
-              f"whose fields are not literal")
+        print(f"  {unresolved['writes']} write()/create() call(s) whose "
+              f"fields are only known at run time")
     if unresolved["depends"]:
-        print(f"not resolved: {len(unresolved['depends'])} depends path(s), "
-              f"e.g. {unresolved['depends'][0]}")
+        print(f"  {len(unresolved['depends'])} depends path(s) on unknown "
+              f"fields, e.g. {unresolved['depends'][0]}")
 
 
-def render_field_ranking(method: str, rows: list[dict[str, Any]],
-                         total: int) -> None:
-    print(f"{method}: cost by written field (details: --fields NAME)\n")
-    print(f"{'SCORE':>7}  {'FIELD':<32} MOST EXPENSIVE PART")
-    for row in rows:
-        why = row["groups"][0]
-        print(f"{row['score']:>7}  {row['field']:<32} {why['why']}: "
-              f"{why['score']}" + (f"  {why['note']}" if why["note"] else ""))
-    print(f"\n{len(rows)} of {total} writable field(s)")
+def _render_field_ranking(method: str, rows: list[dict[str, Any]],
+                          top: int | None, color: bool) -> None:
+    print(f"{_c(BOLD, method, color)}  cost by written field "
+          f"(details: --fields NAME)")
+    if not rows:
+        return
+    base = rows[-1]["score"]  # sorted: what the cheapest field pays too
+    print(f"Writing any field costs at least {base}; ADDS is what the field "
+          f"itself is responsible for.\n")
+    print(f"{'SCORE':>8} {'ADDS':>6}  {'FIELD':<32} BESIDES OWN CODE")
+    for row in rows[:top]:
+        parts = ", ".join(f"{g['why']} {g['score']}" for g in row["groups"]
+                          if g["why"] != "own code" and g["score"])
+        print(f"{row['score']:>8} {'+' + str(row['score'] - base):>6}  "
+              f"{row['field']:<32} {parts or '-'}")
+    print(f"\n{len(rows[:top])} of {len(rows)} writable field(s)")
 
 
 def list_checks(cfg: Config) -> None:

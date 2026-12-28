@@ -1495,7 +1495,8 @@ class ScoreTests(unittest.TestCase):
             """)
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 main(["score", tmp, "--top", "1"])
-        self.assertIn("one > search() in 1 loop(s)", out.getvalue())
+        self.assertRegex(out.getvalue(), r"10  search\(\) in a loop .*:3\n"
+                                         r" +via one\n")
         self.assertIn("1 of 2 method(s)", out.getvalue())
 
 
@@ -2665,6 +2666,47 @@ class FlowScoreTests(unittest.TestCase):
         """, "--fields", "a")
         self.assertEqual(flow["unresolved"], {
             "depends": ["my.order.b: missing_id.name"], "writes": 1})
+
+    TWO = """
+        a = fields.Integer()
+
+        def run(self):
+            for order in self:
+                self._find()
+
+        def _find(self):
+            QUERY
+
+        def write(self, vals):
+            QUERY
+            return super().write(vals)
+    """
+
+    def test_several_methods(self):
+        for targets in (["my.order.run,my.order._find"],
+                        ["my.order.run, my.order._find,my.order.run"],
+                        ["my.order.run,", "my.order._find"]):
+            flows = self.flow(targets[0], self.TWO, *targets[1:])
+            self.assertEqual({t: f["score"] for t, f in flows.items()},
+                             {"my.order.run": 10, "my.order._find": 1})
+        self.flow("my.order.run,my.order.nope", self.TWO, code=2)
+
+    def test_text_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(tmp, "models.py", HEADER + (
+                "class Order(models.Model):\n"
+                '    _name = "my.order"\n'
+                + textwrap.indent(textwrap.dedent(self.TWO), "    ")
+            ).replace("QUERY", self.QUERY))
+            with contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                main(["score", "my.order.run,my.order.write", tmp])
+        out = stdout.getvalue()
+        self.assertRegex(out, r"SCORE  METHOD\n +10  my.order.run\n"
+                              r" +<=2  my.order.write")
+        self.assertIn("own code (100%)", out)
+        self.assertIn("via my.order._find\n", out)
+        self.assertRegex(out, r"2 +\+0  a ")
 
     def test_unknown_targets_exit_2(self):
         for target, args in (("my.nope.write", ()), ("my.order.nope", ()),
