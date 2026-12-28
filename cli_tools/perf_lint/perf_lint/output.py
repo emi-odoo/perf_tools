@@ -110,6 +110,18 @@ def render_scores(scores: list[dict[str, Any]], total: int,
     print(SCORE_LEGEND)
 
 
+def render_lines(lines: list[dict[str, Any]], total: int) -> None:
+    print(f"{'TOTAL':>8} {'METHODS':>7}  S  LINE")
+    for row in lines:
+        print(f"{row['total']:>8} {row['methods']:>7}  "
+              f"{row['solvability'] or '-'}  {_display(row['path'])}:"
+              f"{row['line']}  {', '.join(row['what'])}\n{'':>21}worst: "
+              f"{row['worst']['cost']} in {row['worst']['method']}")
+    print(f"\n{len(lines)} of {total} line(s) with a cost\n"
+          "Total: what the line adds to the scores of all the methods that "
+          "reach it.\nS: solvability, 5 is the easiest, - without a finding.")
+
+
 def _c(code: str, text: str, color: bool) -> str:
     return f"{code}{text}{RESET}" if color else text
 

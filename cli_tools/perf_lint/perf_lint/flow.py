@@ -12,7 +12,7 @@ from typing import Any, Iterable
 
 from .astutils import const_str
 from .model import FieldAccess, FieldDecl, Finding, Project
-from .score import (CallGraph, Cost, Key, add_gains, display_name,
+from .score import (CallGraph, Cost, Edge, Key, add_gains, display_name,
                     summary)
 
 #: (model name, field name)
@@ -78,7 +78,7 @@ class FlowGraph(CallGraph):
         for model in project.registry:
             if model not in project.abstract:
                 self._add_dependents(model)
-        self._edge_cache: dict[Key, list[tuple[Key, int | None]]] = {}
+        self._edge_cache: dict[Key, list[Edge]] = {}
         self._effects_cache: dict[Any, tuple[set[Key], set[Key]]] = {}
 
     # -- fields -------------------------------------------------------------
@@ -245,21 +245,21 @@ class FlowGraph(CallGraph):
                 | self._constraints(changed.recomputed))
         return self._effects_cache[cache_key]
 
-    def _edges(self, key: Key) -> list[tuple[Key, int | None]]:
+    def _edges(self, key: Key) -> list[Edge]:
         if key not in self._edge_cache:
-            edges: list[tuple[Key, int | None]] = [*self.units[key].calls]
+            edges: list[Edge] = [*self.units[key].calls]
             for access in self.accesses.get(key, ()):
                 located = self._locate(access.model, access.name)[-1]
                 if located is None:
                     continue
                 if not access.is_write:
-                    edges += [(method, access.nesting if alone else None)
+                    edges += [Edge(method, access.nesting if alone else None)
                               for method, alone in
                               self.computes(located).items()]
                     continue
                 if key in self._compute_methods([located]):
                     continue  # a compute filling its own field
-                edges += [(method, access.nesting)
+                edges += [Edge(method, access.nesting)
                           for method in self._lookup(access.model, "write")]
                 self._add_effects(edges, access.model, [access.name], False,
                                   access.nesting)
@@ -271,11 +271,11 @@ class FlowGraph(CallGraph):
                                      and not self._is_cached(e[0])]
         return self._edge_cache[key]
 
-    def _add_effects(self, edges: list[tuple[Key, int | None]], model: str,
+    def _add_effects(self, edges: list[Edge], model: str,
                      names: list[str], created: bool, nesting: int) -> None:
         each, once = self._effects(model, names, created)
-        edges += [(method, nesting) for method in sorted(each)]
-        edges += [(method, None) for method in sorted(once)]
+        edges += [Edge(method, nesting) for method in sorted(each)]
+        edges += [Edge(method, None) for method in sorted(once)]
 
     # -- entry points ---------------------------------------------------------
     def explain(self, model: str, method: str,
@@ -449,7 +449,7 @@ class _Flow:
         groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for key, where in reached.items():
             for cost in graph.units[key].costs:
-                nesting, value = cost.at(where.nesting)
+                nesting, value = cost.at(where.nesting, where.single)
                 groups[where.group].append(
                     graph.contribution(reached, value, nesting, key, cost))
         for group, cost in self.extra:

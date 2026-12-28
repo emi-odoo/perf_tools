@@ -16,6 +16,9 @@ CHAIN_METHODS = {
     "with_prefetch", "exists", "browse", "filtered", "filtered_domain",
     "sorted", "search", "search_fetch", "create", "copy",
 }
+# those that never return more records than they are called on
+SAME_RECORDS = CHAIN_METHODS - {
+    "browse", "search", "search_fetch", "create", "copy"}
 SEARCHY = {"search", "search_fetch"}
 # cache flush/invalidation — batching killers when called per iteration
 FLUSH_METHODS = {

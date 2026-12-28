@@ -98,6 +98,7 @@ Everything needed to find a problem, fix it and check the fix. Pass
 | What are all of its costs, not only the three biggest? | `perf-lint score sale.order.action_confirm my_addon/ --costs 0 --format json` |
 | What does writing this field trigger? | `perf-lint score sale.order.write my_addon/ --fields state --format json` |
 | Only the numbers, to compare before and after | `perf-lint score my_addon/ --json` |
+| Which lines slow down the most methods? | `perf-lint score my_addon/ --by-line --format json` |
 | What does SD101 mean, and how is it fixed? | `perf-lint --explain SD101` |
 
 **Steps**
@@ -178,6 +179,7 @@ Everything needed to find a problem, fix it and check the fix. Pass
 | `--fields NAMES` | with `MODEL.METHOD`: comma-separated fields read or written |
 | `--top N` | methods (or fields) to show, 0 for all (default 20, or all with `--json`) |
 | `--costs N` | costs to list per method, or per group with `MODEL.METHOD`, 0 for all (default 3); no effect with `--json` |
+| `--by-line` | rank the lines to fix, not the methods; not with `MODEL.METHOD` nor `--json` |
 | `--json` | only `{"model.method": {"score": integer, "solvable": percent}}`; not the same as `--format json`, which has the details |
 
 `.git`, `__pycache__`, `node_modules`, `.venv` and `venv` directories are
@@ -241,6 +243,7 @@ Sampled on Odoo Community 19.0; not every hit was read.
 ```bash
 perf-lint score my_addon/                       # the 20 most expensive methods
 perf-lint score my_addon/ --top 0 --format json # all of them, with the details
+perf-lint score my_addon/ --by-line             # the 20 lines to look at first
 perf-lint score my_addon/ --costs 10            # the 10 biggest costs of each, not 3
 perf-lint score my_addon/ --json                # all of them, score and solvable %
 perf-lint score my_addon/ --addons-path ~/odoo/addons,~/enterprise
@@ -289,16 +292,29 @@ easy ones count as solvable. A line without `fix` has no finding.
 - Loops stop counting after three, so `fix: -0%` is a real fix, hidden by the
   loops of the callers: look at its gain in the method it is in.
 
+**Start with `--by-line` on a whole project.** The most expensive methods often
+share the same few lines, and list costs of Odoo itself. `--by-line` shows each
+line of your code once, with what it adds to the scores of all the methods that
+reach it. A query in a dependency is counted on your line that leads to it, the
+closest one in a loop. Costs that no line of yours leads to are left out. The
+total ranks lines: methods calling each other count the same query several times.
+
 How the score is counted:
 
 - All overrides of a method are merged, since they all run.
+- A loop over `self` does not multiply when the method is called on one record:
+  a loop variable, a Many2one of it, `search(limit=1)`, `ensure_one()`. So in
+  `for order in self: order.close()`, the `for order in self` of `close()` is
+  free, and so is fixing it, as long as `close()` is called one by one.
+- What is inside a `raise` is not counted: it ends the loop.
 - Each method counts once, by its shortest call chain, up to 5 calls away.
 - Loops accepted with `# noqa`, `--ignore` or a chunked `create([...])` do
   not multiply, and `@ormcache` methods are not followed.
 - `--select`, `--ignore`, `--exclude` and `--plugin` work as for linting.
   The exit code is always 0.
-- `*/tests/*` is skipped by default. `--exclude` replaces that default, so
-  repeat it to keep it: `--exclude "*/tests/*" --exclude "*/migrations/*"`.
+- `*/tests/*` and `*/migrations/*` are skipped by default. `--exclude` replaces
+  that default, so repeat it to keep it:
+  `--exclude "*/tests/*" --exclude "*/migrations/*" --exclude "*/demo/*"`.
 
 It is a ranking, not a query count: branches are ignored, and computes or
 constraints triggered by the ORM are not followed (see below for those). A
@@ -525,7 +541,7 @@ version of any of them.
 | SD109 | message-in-loop | info | `message_post`/`message_notify`/`send_mail` per iteration |
 | SD110 | report-in-loop | info | `_render_qweb_*` per iteration |
 | SD201 | unbounded-search-all | warning | `search([])` with no domain and no `limit=` |
-| SD202 | filtered-after-search | warning | `.filtered()` on a `search()` result — the predicate belongs in the domain |
+| SD202 | filtered-after-search | warning | `.filtered()` on a `search()` result — the predicate belongs in the domain; not when it needs Python (`clean(r.ref) == ref`, `r._is_late()`) |
 | SD203 | len-search | warning | `len(search(...))` — use `search_count()` / `_read_group` |
 | SD204 | sorted-after-search | info | `.sorted()` on a `search()` result — the sort belongs in `order=` |
 | SD205 | search-for-existence | warning | `search()` result used only as a truth test — add `limit=1` |

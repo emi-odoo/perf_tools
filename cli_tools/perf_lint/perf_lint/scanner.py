@@ -10,7 +10,8 @@ from .astutils import const_str, is_cursor, is_env
 from .constants import (
     CHAIN_METHODS, DOMAIN_METHODS, FLUSH_METHODS, HTTP_VERBS,
     PER_RECORD_LAMBDA,
-    PY_AGGREGATES, QUERY_METHODS, RELATIONAL, SEARCHY, WRITE_METHODS,
+    PY_AGGREGATES, QUERY_METHODS, RELATIONAL, SAME_RECORDS, SEARCHY,
+    WRITE_METHODS,
 )
 from .model import (
     CallSite, DomainTerm, FieldAccess, FieldInfo, MethodInfo, ModelClass,
@@ -38,6 +39,22 @@ def searchy_call(e: ast.AST, depth: int = 0) -> ast.Call | None:
 
 def _has_limit(call: ast.Call) -> bool:
     return any(kw.arg == "limit" for kw in call.keywords)
+
+
+def _needs_python(call: ast.Call) -> bool:
+    """filtered(lambda r: clean(r.ref) == ref) or filtered(lambda r: r._ok()):
+    no domain does that."""
+    fn = call.args[0] if call.args else None
+    if not isinstance(fn, ast.Lambda) or not fn.args.args \
+            or not isinstance(call.func, ast.Attribute) \
+            or call.func.attr != "filtered":
+        return False
+    param = fn.args.args[0].arg
+    return any(isinstance(n, ast.Call) and (
+        any(param in _names(arg) for arg in n.args)
+        or isinstance(n.func, ast.Attribute)
+        and isinstance(n.func.value, ast.Name) and n.func.value.id == param)
+        for n in ast.walk(fn.body))
 
 
 def _names(node: ast.AST) -> set[str]:
@@ -74,9 +91,13 @@ class FuncScanner(ast.NodeVisitor):
         self.symbols: dict[str, Resolved] = {}
         if klass and klass.is_model:
             self.symbols["self"] = ("model", klass.model)
+        #: name -> how many records it holds, see count()
+        self.counts = {"self": "self"}
         self.loops: list[ast.AST] = []
-        #: per-record lambda -> the recordset it runs over, when known
-        self.lambda_loops: dict[ast.Lambda, Resolved | None] = {}
+        #: how many of `loops` are over self
+        self.self_loops = 0
+        #: per-record lambda -> the recordset it runs over
+        self.lambda_loops: dict[ast.Lambda, ast.expr] = {}
         #: name -> the browse(loop variable) call it was assigned from
         self.browsed: dict[str, ast.Call] = {}
         #: name -> the search() call it was assigned from (for limit= checks)
@@ -86,7 +107,12 @@ class FuncScanner(ast.NodeVisitor):
         if isinstance(node, ast.expr):
             self.mod.loop_depth.setdefault(
                 (node.lineno, node.col_offset), len(self.loops))
+            self.mod.self_depth.setdefault(
+                (node.lineno, node.col_offset), self.self_loops)
         super().visit(node)
+
+    def visit_Raise(self, node: ast.Raise) -> None:
+        """Not scanned: it ends the loops, so it never runs once per record."""
 
     def _field(self, model: str | None, name: str) -> FieldInfo:
         info = self.project.field_info(model, name)
@@ -141,16 +167,63 @@ class FuncScanner(ast.NodeVisitor):
                     return base
         return None
 
+    def count(self, e: ast.AST | None) -> str:
+        """How many records an expression holds: "one", "self" (as many as
+        self, or fewer) or "" when unknown."""
+        if isinstance(e, ast.Name):
+            return self.counts.get(e.id, "")
+        if isinstance(e, ast.Attribute):
+            if e.attr == "_origin":
+                return self.count(e.value)
+            base = self.resolve(e.value)
+            if base and self._field(base[1], e.attr)[0] == "Many2one":
+                return self.count(e.value)
+        if isinstance(e, ast.Subscript) and self.resolve(e.value) \
+                and isinstance(e.slice, ast.Constant) \
+                and type(e.slice.value) is int:
+            return "one"
+        if isinstance(e, ast.Call):
+            f = e.func
+            if isinstance(f, ast.Name) and f.id == "super":
+                return self.count(e.args[1]) if len(e.args) > 1 else "self"
+            if isinstance(f, ast.Attribute):
+                if f.attr in SAME_RECORDS:
+                    return self.count(f.value)
+                if f.attr in SEARCHY and any(
+                        kw.arg == "limit" and isinstance(kw.value, ast.Constant)
+                        and kw.value.value == 1 for kw in e.keywords):
+                    return "one"
+                if f.attr == "create" and e.args \
+                        and isinstance(e.args[0], ast.Dict):
+                    return "one"
+        return ""
+
     # -- loops --------------------------------------------------------------
+    def _enter(self, loop: ast.AST, over: ast.AST | None) -> int:
+        """Returns what self_loops was, to set it back after the loop."""
+        before = self.self_loops
+        self.loops.append(loop)
+        self.self_loops += self.count(over) == "self"
+        return before
+
+    def _leave(self, before: int) -> None:
+        self.loops.pop()
+        self.self_loops = before
+
+    def _set_target(self, target: ast.AST, over: ast.AST) -> None:
+        kind = self.resolve(over)
+        if isinstance(target, ast.Name):
+            if kind:
+                self.symbols[target.id] = ("record", kind[1])
+            self.counts[target.id] = "one" if kind else ""
+
     def visit_For(self, node: ast.For) -> None:
         self.visit(node.iter)  # evaluated once, outside the loop
-        kind = self.resolve(node.iter)
-        if kind and isinstance(node.target, ast.Name):
-            self.symbols[node.target.id] = ("record", kind[1])
-        self.loops.append(node)
+        before = self._enter(node, node.iter)
+        self._set_target(node.target, node.iter)
         for stmt in node.body:
             self.visit(stmt)
-        self.loops.pop()
+        self._leave(before)
         for stmt in node.orelse:  # runs once, after the loop
             self.visit(stmt)
 
@@ -165,19 +238,19 @@ class FuncScanner(ast.NodeVisitor):
 
     def _visit_comp(self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp
                     | ast.DictComp, elts: list[ast.expr]) -> None:
+        before, counts = self.self_loops, dict(self.counts)
         for i, gen in enumerate(node.generators):
             self.visit(gen.iter)
-            kind = self.resolve(gen.iter)
-            if kind and isinstance(gen.target, ast.Name):
-                self.symbols[gen.target.id] = ("record", kind[1])
             if i == 0:  # the next iterables run once per item of this one
-                self.loops.append(node)
+                self._enter(node, gen.iter)
+            self._set_target(gen.target, gen.iter)
         for gen in node.generators:
             for cond in gen.ifs:
                 self.visit(cond)
         for e in elts:
             self.visit(e)
-        self.loops.pop()
+        self._leave(before)
+        self.counts = counts
 
     def visit_ListComp(
             self, node: ast.ListComp | ast.SetComp | ast.GeneratorExp,
@@ -192,26 +265,29 @@ class FuncScanner(ast.NodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda) -> None:
         if node in self.lambda_loops:  # runs once per record
-            outer = self.symbols
-            over = self.lambda_loops[node]
+            outer, counts = self.symbols, self.counts
+            records = self.lambda_loops[node]
+            over = self.resolve(records)
+            before = self._enter(node, records)
             if over and node.args.args:
-                self.symbols = {**outer,
-                                node.args.args[0].arg: ("record", over[1])}
-            self.loops.append(node)
+                name = node.args.args[0].arg
+                self.symbols = {**outer, name: ("record", over[1])}
+                self.counts = {**counts, name: "one"}
             self.visit(node.body)
-            self.loops.pop()
-            self.symbols = outer
+            self._leave(before)
+            self.symbols, self.counts = outer, counts
         else:
             self.generic_visit(node)
 
     # -- assignments ----------------------------------------------------------
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
-        kind = self.resolve(node.value)
+        kind, count = self.resolve(node.value), self.count(node.value)
         origin = (searchy_call(node.value)
                   if kind and kind[0] == "search_result" else None)
         for t in node.targets:
             if isinstance(t, ast.Name):
+                self.counts[t.id] = count
                 if kind:
                     self.symbols[t.id] = kind
                 else:
@@ -264,6 +340,8 @@ class FuncScanner(ast.NodeVisitor):
                 and self.resolve(node.target) and self.resolve(node.value):
             self.mod.union_in_loop.append(node)
         self.generic_visit(node)
+        if isinstance(node.target, ast.Name):
+            self.counts[node.target.id] = ""
 
     def visit_Compare(self, node: ast.Compare) -> None:
         if self.loops and len(node.ops) == 1 \
@@ -343,7 +421,7 @@ class FuncScanner(ast.NodeVisitor):
         if isinstance(func, ast.Attribute) and func.attr in PER_RECORD_LAMBDA:
             for a in list(node.args) + [kw.value for kw in node.keywords]:
                 if isinstance(a, ast.Lambda):
-                    self.lambda_loops[a] = self.resolve(func.value)
+                    self.lambda_loops[a] = func.value
 
         if isinstance(func, ast.Name) and func.id == "len" and node.args:
             a = node.args[0]
@@ -383,7 +461,7 @@ class FuncScanner(ast.NodeVisitor):
                 node, func.attr, called_on[1], False, is_super,
                 self.klass, self.method,
                 _written_fields(node) if func.attr in WRITE_METHODS
-                else None))
+                else None, self.count(func.value)))
             path = const_str(node.args[0]) if node.args else None
             if func.attr in PER_RECORD_LAMBDA and path:
                 self._add_path(called_on[1], path)
@@ -403,7 +481,8 @@ class FuncScanner(ast.NodeVisitor):
                 if recv and self._joins_the_loop(node):
                     self.mod.filtered_join.append(
                         (node, self.klass, self.method))
-                if recv and recv[0] == "search_result":
+                if recv and recv[0] == "search_result" \
+                        and not _needs_python(node):
                     lst = (self.mod.filtered_after_search
                            if fname == "filtered"
                            else self.mod.sorted_after_search)

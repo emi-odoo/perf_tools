@@ -16,17 +16,17 @@ from .context import (
 from .constants import SEVERITIES, SEV_RANK
 from .flow import WRITES, FlowGraph, UnknownTarget
 from .output import (
-    explain, list_checks, render_json, render_scores, render_targets,
-    render_text,
+    explain, list_checks, render_json, render_lines, render_scores,
+    render_targets, render_text,
 )
 from .runner import Config, analyze, load_plugin
-from .score import score_methods
+from .score import score_lines, score_methods
 
 
 #: a `model.method` argument of `score`
 TARGET_RE = re.compile(r"[a-z_]\w*(\.\w+)+")
 #: what `score` skips unless --exclude is given
-SCORE_EXCLUDES = ["*/tests/*"]
+SCORE_EXCLUDES = ["*/tests/*", "*/migrations/*"]
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
@@ -132,7 +132,8 @@ def score_main(argv: list[str]) -> int:
                     "they call, multiplied by 10 per loop crossed. With a "
                     "model.method (or several, comma-separated) before "
                     "the paths, explain those, ORM side effects included. "
-                    "Skips */tests/* unless --exclude is given.")
+                    "Skips */tests/* and */migrations/* unless --exclude "
+                    "is given.")
     _add_common(parser)
     parser.add_argument("--top", type=int, metavar="N",
                         help="methods to show, 0 for all (default: 20, or "
@@ -140,6 +141,10 @@ def score_main(argv: list[str]) -> int:
     parser.add_argument("--costs", type=int, default=3, metavar="N",
                         help="costs to list per method, or per group with a "
                              "model.method, 0 for all (default: 3)")
+    parser.add_argument("--by-line", action="store_true",
+                        help="rank the lines to fix instead of the methods, "
+                             "each counted once for all the methods it slows "
+                             "down")
     parser.add_argument("--json", dest="format", action="store_const",
                         const="scores", help="only the scores, as "
                         '{"model.method": {"score": integer, '
@@ -152,6 +157,9 @@ def score_main(argv: list[str]) -> int:
     args.paths = args.paths or ["."]
     if args.fields and not targets:
         parser.error("--fields needs a model.method")
+    if args.by_line and (targets or args.format == "scores"):
+        parser.error("--by-line ranks all the lines: no model.method, "
+                     "no --json (use --format json)")
     context = _context(args) or declared_addons_paths([*args.paths, "."])
     if not context:
         print("perf_lint: no addons path found (--addons-path, or addons_path "
@@ -168,6 +176,14 @@ def score_main(argv: list[str]) -> int:
         if context else []
     graph = cache.graph(args.paths, excludes, cfg, context_dirs, args.plugin)
     graph.max_costs = args.costs or None
+    if args.by_line:
+        lines = score_lines(graph)
+        top = 20 if args.top is None else args.top or None
+        if args.format == "json":
+            print(json.dumps(lines[:top], indent=2))
+        else:
+            render_lines(lines[:top], len(lines))
+        return 0
     try:
         results = _score_targets(targets, fields, graph) \
             if targets else {"": score_methods(graph)}

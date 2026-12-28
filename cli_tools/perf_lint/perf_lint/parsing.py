@@ -78,6 +78,9 @@ def parse_method(node: ast.FunctionDef | ast.AsyncFunctionDef) -> MethodInfo:
                 info.constrains.extend(args)
             elif dec.func.attr == "ondelete":
                 info.is_ondelete = True
+    info.is_single = any(
+        isinstance(stmt, ast.Expr)
+        and ast.unparse(stmt) == "self.ensure_one()" for stmt in node.body)
     return info
 
 

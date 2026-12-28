@@ -73,7 +73,7 @@ def graph(paths: list[str], excludes: list[str], cfg: Config,
     for mod in project.modules:  # the graph has what it needs from them
         mod.models, mod.other_classes, mod.functions = [], [], []
         mod.calls, mod.accesses, mod.query_events = [], [], []
-        mod.loop_depth, mod.looked_up = {}, {}
+        mod.loop_depth, mod.self_depth, mod.looked_up = {}, {}, {}
     project.modules, project.data_files = [], []
     if not broken:
         _save(key, result)
@@ -108,11 +108,13 @@ def _prune(project: Project) -> None:
             strip(method.node, keep="decorator_list")
         nodes = [call.node for call in mod.calls] \
             + [event.node for event in mod.query_events]
-        depth = {pos: mod.loop_depth[pos] for node in nodes
-                 if (pos := (node.lineno, node.col_offset)) in mod.loop_depth}
+        used = {(node.lineno, node.col_offset) for node in nodes}
+        for depths in mod.loop_depth, mod.self_depth:
+            for pos in depths.keys() - used:
+                del depths[pos]
         for node in nodes:
             strip(node)
-        mod.tree, mod.lines, mod.loop_depth = ast.Module([], []), [], depth
+        mod.tree, mod.lines = ast.Module([], []), []
         for name in ("domain_terms", "len_search", "filtered_after_search",
                      "sorted_after_search", "search_slice", "agg_over_search",
                      "filtered_join", "browse_in_loop", "union_in_loop",

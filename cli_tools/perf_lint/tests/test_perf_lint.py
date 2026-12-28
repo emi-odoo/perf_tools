@@ -18,7 +18,8 @@ import textwrap
 import unittest
 import unittest.mock
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".."))
 
 from perf_lint import Config, cache, lint  # noqa: E402
 from perf_lint.cli import main  # noqa: E402
@@ -27,6 +28,16 @@ from perf_lint.parsing import analyze_file  # noqa: E402
 # not the cache of whoever runs the tests
 _CACHE = tempfile.TemporaryDirectory()
 os.environ["XDG_CACHE_HOME"] = _CACHE.name
+
+_CWD = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    # `score` looks for an odoo.conf from the current folder up: inside an
+    # Odoo project, every test would parse all of its addons
+    unittest.addModuleCleanup(os.chdir, os.getcwd())
+    os.chdir(_CWD.name)
+
 
 HEADER = "from odoo import api, fields, models\n\n\n"
 
@@ -347,6 +358,21 @@ class OrmCheckTests(unittest.TestCase):
                 return sum(lines.mapped(lambda r: 1))
         """)
         self.assertEqual(codes(findings), [])
+
+
+class FilteredInPythonTests(unittest.TestCase):
+    def test_only_what_a_domain_can_do_is_flagged(self):
+        for predicate, expected in (("t.name == 'a'", ["SD202"]),
+                                    ("t.name.startswith('a')", ["SD202"]),
+                                    ("clean(t.name) == 'a'", []),
+                                    ("t._is_late()", [])):
+            with self.subTest(predicate=predicate):
+                findings, _n = lint_model(f"""
+                    def load(self):
+                        found = self.search([("name", "!=", False)])
+                        return found.filtered(lambda t: {predicate})
+                """, select=["SD202"])
+                self.assertEqual(codes(findings), expected)
 
 
 class IndexCheckTests(unittest.TestCase):
@@ -1404,6 +1430,96 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(self.score(
             body.format(""), args=["--ignore", "SD1"])[name]["score"], 1)
 
+    #: calls of _each() from a loop, is it on one record each time?
+    CALLS_IN_A_LOOP = [
+        ("x._each()", True),
+        ("x.sudo()._each()", True),
+        ("x.parent_id._each()", True),
+        ("y = x\n        y._each()", True),
+        ("self.search([('a', '=', 1)], limit=1)._each()", True),
+        ("x._relay()", True),
+        ("x._one()", True),
+        ("self._one()", True),
+        ("self._each()", False),
+        ("x.child_ids._each()", False),
+        ("y = x\n        y |= self\n        y._each()", False),
+        ("x._children()", False),
+    ]
+
+    def test_loop_over_a_single_record_is_not_multiplied(self):
+        query = "self.env['my.tag'].search([('a', '=', 1)])"
+        for call, single in self.CALLS_IN_A_LOOP:
+            with self.subTest(call=call):
+                result = self.solvable(
+                    "parent_id = fields.Many2one('my.order')\n"
+                    "child_ids = fields.One2many('my.order', 'parent_id')\n\n"
+                    f"def run(self):\n    for x in self:\n        {call}\n\n"
+                    f"def _each(self):\n    for y in self:\n        {query}\n\n"
+                    "def _relay(self):\n    self._each()\n\n"
+                    "def _children(self):\n    self.child_ids._each()\n\n"
+                    "def _one(self):\n    self.ensure_one()\n"
+                    "    self._each()\n", ())
+                queries = [c for c in result["top"] if c["chain"][-1]
+                           == "my.order._each"]
+                self.assertEqual([c["cost"] for c in queries],
+                                 [10 if single else 100])
+
+    def test_query_of_an_error_message_is_not_counted(self):
+        body = """
+            def check(self):
+                for order in self:
+                    if order.line_ids:
+                        raise ValueError(self.env["my.tag"].search([]))
+        """
+        self.assertEqual(self.score(body), {})
+        self.assertEqual(lint_model(body)[0], [])
+
+    def test_by_line(self):
+        source = HEADER + textwrap.dedent("""
+            class Order(models.Model):
+                _name = "my.order"
+
+                def a(self):
+                    self.ref()
+
+                def b(self):
+                    for order in self:
+                        order.ref()
+
+                def ref(self):
+                    return self.env.ref("base.x")
+
+                def post(self):
+                    for order in self:
+                        order._ctx_post()
+        """)
+        dependency = HEADER + textwrap.dedent("""
+            class Order(models.Model):
+                _name = "my.order"
+
+                def _ctx_post(self):
+                    self.search([("a", "=", 1)])
+                    self.search([("a", "=", 2)])
+        """)
+        with tempfile.TemporaryDirectory() as tmp, \
+                tempfile.TemporaryDirectory() as ctx:
+            AddonsPathTests._write(tmp, "models.py", source)
+            AddonsPathTests._write(ctx, "models.py", dependency)
+            args = ["score", tmp, "--addons-path", ctx, "--by-line"]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main([*args, "--format", "json"]), 0)
+            with contextlib.redirect_stdout(io.StringIO()) as text:
+                self.assertEqual(main([*args, "--top", "1"]), 0)
+        lines = source.splitlines()
+        self.assertEqual(
+            [(lines[r["line"] - 1].strip(), r["total"], r["methods"],
+              r["what"], r["worst"]) for r in json.loads(out.getvalue())],
+            [("order._ctx_post()", 20, 1, ["calls into dependencies"],
+              {"method": "my.order.post", "cost": 20}),
+             ('return self.env.ref("base.x")', 12, 3, ["env.ref()"],
+              {"method": "my.order.b", "cost": 10})])
+        self.assertIn("1 of 2 line(s)", text.getvalue())
+
     def test_recursion_terminates(self):
         scores = self.score("""
             def ping(self):
@@ -1502,7 +1618,7 @@ class ScoreTests(unittest.TestCase):
 
                     def post_all(self):
                         for order in self:
-                            order._post()
+                            self._post()
             """)
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 main(["score", tmp, "--addons-path", ctx, "--format", "json"])
@@ -1531,7 +1647,7 @@ class ScoreTests(unittest.TestCase):
 
     def test_solvable_is_what_the_fix_removes(self):
         caller = ("def run(self):\n    for x in self:\n"
-                  "        x._find()\n\ndef _find(self):\n    ")
+                  "        self._find()\n\ndef _find(self):\n    ")
         for body, fixed, percent in self.EASY_FIXES:
             for target in ((), ("my.order.run",)):
                 with self.subTest(body=body, target=target):
@@ -1541,7 +1657,7 @@ class ScoreTests(unittest.TestCase):
                     self.assertEqual(before["after"], after["score"])
 
     def test_gain_per_line(self):
-        body = ("def run(self):\n    for x in self:\n        x._find()\n"
+        body = ("def run(self):\n    for x in self:\n        self._find()\n"
                 "    self.search([('a', '=', 1)])\n\n"
                 "def _find(self):\n    for x in self:\n"
                 "        self.search([('a', '%s', x.a)])")
@@ -2991,7 +3107,8 @@ class Portal(http.Controller):
             graph = cache.graph([os.path.join(root, "app")], [], Config(),
                                 [os.path.join(root, "lib")], [])
             page = os.path.join(root, "lib", "code.py") + ":Portal"
-            self.assertEqual(graph.units[page, "page"].calls,
+            self.assertEqual([edge[:2] for edge in
+                              graph.units[page, "page"].calls],
                              [((page, "_values"), 1)])
 
     def test_damaged_cache(self):

@@ -8,7 +8,7 @@ from __future__ import annotations
 import ast
 from collections import defaultdict
 from dataclasses import dataclass, field as dc_field
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 from .constants import QUERY_METHODS
 from .model import EASY, Finding, MethodInfo, ModelClass, ModuleCtx, Project
@@ -27,6 +27,16 @@ SEVERITY_COST = {"info": 1, "warning": 3, "error": 10}
 Key = tuple[str, str]
 
 
+class Edge(NamedTuple):
+    """A call, or something the ORM runs."""
+    target: Key
+    nesting: int | None  # loops around it; None: once for the whole batch
+    self_nesting: int = 0  # those of them over self
+    on: str = ""  # how many records it runs on, see FuncScanner.count
+    path: str = ""
+    line: int = 0
+
+
 @dataclass
 class Cost:
     base: int
@@ -38,10 +48,14 @@ class Cost:
     solvability: int = 0
     #: what a fix leaves of it, out of its loops
     left: int = 0
+    #: how many of its loops are over self
+    self_nesting: int = 0
 
-    def at(self, nesting: int) -> tuple[int, int]:
-        """(loops, cost) once called from inside `nesting` loops."""
-        nesting = min(nesting + self.nesting, MAX_NESTING)
+    def at(self, nesting: int, single: bool = False) -> tuple[int, int]:
+        """(loops, cost) once called from inside `nesting` loops, on a single
+        record or not."""
+        nesting += self.nesting - (self.self_nesting if single else 0)
+        nesting = min(nesting, MAX_NESTING)
         return nesting, self.base * LOOP_FACTOR ** nesting
 
     def after(self, nesting: int) -> int:
@@ -56,6 +70,8 @@ class Reached:
     nesting: int
     caller: Key | None
     group: str  # why the ORM runs it, for `score model.method`
+    single: bool = False  # on one record: its loops over self do not count
+    call: Edge | None = None
 
 
 @dataclass
@@ -63,7 +79,11 @@ class Unit:
     """A method as it runs: every override of it, merged."""
     sites: list[tuple[ModuleCtx, MethodInfo]] = dc_field(default_factory=list)
     costs: list[Cost] = dc_field(default_factory=list)
-    calls: list[tuple[Key, int]] = dc_field(default_factory=list)
+    calls: list[Edge] = dc_field(default_factory=list)
+
+    @property
+    def single(self) -> bool:
+        return any(method.is_single for _mod, method in self.sites)
 
 
 def summary(score: int, costs: list[tuple[int, int, int]],
@@ -98,6 +118,7 @@ class CallGraph:
 
     def __init__(self, project: Project, findings: list[Finding]) -> None:
         self.units: dict[Key, Unit] = defaultdict(Unit)
+        self.linted = {m.path for m in project.modules if not m.is_context}
         self.parents = project.parents
         self.by_name: dict[str, set[Key]] = defaultdict(set)
         self.by_owner: dict[str, set[Key]] = defaultdict(set)
@@ -138,7 +159,8 @@ class CallGraph:
             self.units[_key(mod, ev.klass, ev.method)].costs.append(Cost(
                 1, mod.loop_depth[pos] if counts else 0, f"{ev.fname}()",
                 mod.path, ev.node.lineno,
-                solvability.get(pos, 0), left=1))
+                solvability.get(pos, 0), left=1,
+                self_nesting=mod.self_depth[pos] if counts else 0))
         spans = [(m.node.lineno, m.node.end_lineno or 0, _key(mod, k, m))
                  for k in mod.models + mod.other_classes
                  for m in k.methods.values()]
@@ -155,14 +177,16 @@ class CallGraph:
                         SEVERITY_COST[f.severity],
                         mod.loop_depth.get((f.line, f.offset), 0),
                         f"{f.code} {f.name}", f.path, f.line,
-                        f.solvability))
+                        f.solvability, self_nesting=mod.self_depth.get(
+                            (f.line, f.offset), 0)))
 
     def _add_calls(self, mod: ModuleCtx) -> None:
         batched = {id(ev.node) for ev in mod.query_events if ev.batched}
         for call in mod.calls:
             caller = self.units[_key(mod, call.klass, call.method)]
             pos = (call.node.lineno, call.node.col_offset)
-            nesting = 0 if id(call.node) in batched else mod.loop_depth[pos]
+            nesting, self_nesting = (0, 0) if id(call.node) in batched \
+                else (mod.loop_depth[pos], mod.self_depth[pos])
             if call.is_function:
                 targets = {(mod.path, call.name)} & self.units.keys()
             elif call.is_super:  # sibling overrides are in the same unit
@@ -170,8 +194,9 @@ class CallGraph:
                            for t in self._lookup(p, call.name)}
             else:
                 targets = self._lookup(call.model, call.name)
-            caller.calls += [(target, nesting) for target in sorted(targets)
-                             if not self._is_cached(target)]
+            caller.calls += [
+                Edge(target, nesting, self_nesting, call.on, mod.path, pos[0])
+                for target in sorted(targets) if not self._is_cached(target)]
 
     def _is_cached(self, key: Key) -> bool:
         return any("ormcache" in ast.unparse(decorator)
@@ -191,41 +216,50 @@ class CallGraph:
                 for key in self._lookup(p, name, seen | {model})}
 
     def reach(self, seeds: dict[Key, tuple[int, str]],
-              edges: Callable[[Key], Sequence[tuple[Key, int | None]]],
+              edges: Callable[[Key], Sequence[Edge]],
               ) -> dict[Key, Reached]:
         """Everything the seeds call, {method: (loops, why)}, each method by
-        its shortest call chain.
-
-        edges: (method, loops around the call); None: runs once for the whole
-        batch, whatever the loops."""
-        reached = {key: Reached(nesting, None, group)
+        its shortest call chain."""
+        reached = {key: Reached(nesting, None, group, self.units[key].single)
                    for key, (nesting, group) in seeds.items()}
         frontier = list(seeds)
         for _hop in range(MAX_HOPS):
             found: dict[Key, Reached] = {}
             for caller in frontier:
                 outer = reached[caller]
-                for callee, nesting in edges(caller):
-                    total = 0 if nesting is None else outer.nesting + nesting
-                    if callee not in reached and (
-                            callee not in found
-                            or total > found[callee].nesting):
-                        found[callee] = Reached(total, caller, outer.group)
+                for edge in edges(caller):
+                    callee = edge.target
+                    if callee in reached:
+                        continue
+                    total = 0 if edge.nesting is None else (
+                        outer.nesting + edge.nesting
+                        - (edge.self_nesting if outer.single else 0))
+                    single = edge.on == "one" or self.units[callee].single \
+                        or edge.on == "self" and outer.single
+                    old = found.get(callee)
+                    if not old or (total, not single) > (
+                            old.nesting, not old.single):
+                        found[callee] = Reached(
+                            total, caller, outer.group, single, edge)
             reached.update(found)
             frontier = list(found)
         return reached
 
-    def score(self, root: Key) -> dict[str, Any]:
+    def contributors(self, root: Key) -> tuple[
+            dict[Key, Reached], list[tuple[int, int, Key, Cost]]]:
+        """What the root calls, and [(cost, loops, method, Cost)]."""
         reached = self.reach({root: (0, "")},
                              lambda key: self.units[key].calls)
-        contributors = []
-        own = 0
+        found = []
         for key, where in reached.items():
             for cost in self.units[key].costs:
-                nesting, value = cost.at(where.nesting)
-                if key == root:
-                    own += value
-                contributors.append((value, nesting, key, cost))
+                nesting, value = cost.at(where.nesting, where.single)
+                found.append((value, nesting, key, cost))
+        return reached, found
+
+    def score(self, root: Key) -> dict[str, Any]:
+        reached, contributors = self.contributors(root)
+        own = sum(value for value, _n, key, _c in contributors if key == root)
         score = sum(c[0] for c in contributors)
         easy = summary(score, [
             (value, cost.after(reached[key].nesting), cost.solvability)
@@ -242,6 +276,24 @@ class CallGraph:
             "line": method.node.lineno,
             **easy, "own": own, "top": top,
         }
+
+    def blame(self, reached: dict[Key, Reached], key: Key,
+              cost: Cost) -> tuple[str, int] | None:
+        """The linted line to change: the query itself, else the closest call
+        leading to it, preferably one in a loop."""
+        if cost.path in self.linted:
+            return cost.path, cost.line
+        closest = None
+        where = reached[key]
+        while where.call and where.caller:
+            call, where = where.call, reached[where.caller]
+            if call.path in self.linted:
+                loops = (call.nesting or 0) - (
+                    call.self_nesting if where.single else 0)
+                if loops:
+                    return call.path, call.line
+                closest = closest or (call.path, call.line)
+        return closest
 
     @staticmethod
     def contribution(reached: dict[Key, Reached], value: int, nesting: int,
@@ -271,3 +323,41 @@ def score_methods(graph: CallGraph) -> list[dict[str, Any]]:
     return sorted((s for s in scores if s["score"]),
                   key=lambda s: (-s["score"], -s["own"], s["path"],
                                  s["line"]))
+
+
+def score_lines(graph: CallGraph) -> list[dict[str, Any]]:
+    """Every linted line behind these scores, by what it adds to all of them.
+
+    One line is often behind many methods, and a query in a dependency is
+    counted on the linted line leading to it."""
+    lines: dict[tuple[str, int], dict[str, Any]] = {}
+    for root, unit in list(graph.units.items()):
+        if all(mod.is_context for mod, _m in unit.sites):
+            continue
+        reached, contributors = graph.contributors(root)
+        costs: dict[tuple[str, int], int] = defaultdict(int)
+        for value, _nesting, key, cost in contributors:
+            where = graph.blame(reached, key, cost)
+            if where is None:  # all of it is in the dependencies
+                continue
+            costs[where] += value
+            row = lines.setdefault(where, {
+                "path": where[0], "line": where[1], "total": 0, "methods": 0,
+                "what": set(), "solvability": None, "worst": None})
+            if cost.path in graph.linted:
+                row["what"].add(cost.label)
+                if cost.solvability:
+                    row["solvability"] = min(
+                        cost.solvability, row["solvability"] or 5)
+            else:
+                row["what"].add("calls into dependencies")
+        for where, value in costs.items():
+            row = lines[where]
+            row["total"] += value
+            row["methods"] += 1
+            if not row["worst"] or value > row["worst"]["cost"]:
+                row["worst"] = {"method": display_name(root), "cost": value}
+    for row in lines.values():
+        row["what"] = sorted(row["what"])
+    return sorted(lines.values(), key=lambda r: (
+        -r["total"], r["path"], r["line"]))

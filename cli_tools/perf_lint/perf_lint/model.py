@@ -75,6 +75,7 @@ class MethodInfo:
     constrains: list[str] = dc_field(default_factory=list)
     is_compute: bool = False
     is_ondelete: bool = False
+    is_single: bool = False  # starts with self.ensure_one()
 
 
 @dataclass
@@ -141,6 +142,8 @@ class CallSite:
     method: MethodInfo
     #: field names of a literal write()/create() argument, None if unknown
     fields: list[str] | None = None
+    #: how many records it is called on, see FuncScanner.count
+    on: str = ""
 
 
 @dataclass
@@ -176,6 +179,8 @@ class ModuleCtx:
     accesses: list[FieldAccess] = dc_field(default_factory=list)
     #: (line, column) of an expression -> number of loops around it
     loop_depth: dict[tuple[int, int], int] = dc_field(default_factory=dict)
+    #: same, only the loops over `self`: they run once when it is one record
+    self_depth: dict[tuple[int, int], int] = dc_field(default_factory=dict)
     query_events: list[QueryEvent] = dc_field(default_factory=list)
     domain_terms: list[DomainTerm] = dc_field(default_factory=list)
     len_search: list[ShapeHit] = dc_field(default_factory=list)
