@@ -34,11 +34,19 @@ class Cost:
     label: str
     path: str
     line: int
+    #: what an easy fix leaves of it, out of its loops; None: no easy fix
+    left: int | None = None
 
     def at(self, nesting: int) -> tuple[int, int]:
         """(loops, cost) once called from inside `nesting` loops."""
         nesting = min(nesting + self.nesting, MAX_NESTING)
         return nesting, self.base * LOOP_FACTOR ** nesting
+
+    def after(self, nesting: int) -> int:
+        """The cost at() gives, once the easy fix is done."""
+        if self.left is None:
+            return self.at(nesting)[1]
+        return self.left * LOOP_FACTOR ** min(nesting, MAX_NESTING)
 
 
 @dataclass
@@ -54,6 +62,11 @@ class Unit:
     sites: list[tuple[ModuleCtx, MethodInfo]] = dc_field(default_factory=list)
     costs: list[Cost] = dc_field(default_factory=list)
     calls: list[tuple[Key, int]] = dc_field(default_factory=list)
+
+
+def solvable(score: int, after: int) -> int:
+    """The % of the score that the easy fixes remove."""
+    return 100 * (score - after) // score if score else 0
 
 
 def _key(mod: ModuleCtx, klass: ModelClass | None,
@@ -92,6 +105,9 @@ class CallGraph:
         # a loop the linter accepts (chunking, noqa, --ignore) is not a loop
         in_loop = {(f.line, f.offset) for f in findings
                    if f.code.startswith("SD1")}
+        # chained calls share a position: easy only if they all are
+        easy = in_loop - {(f.line, f.offset) for f in findings
+                          if f.code.startswith("SD1") and not f.easy}
         # the query of super().write() is that of the write() being overridden
         to_super = {id(call.node) for call in mod.calls if call.is_super}
         for ev in mod.query_events:
@@ -101,7 +117,8 @@ class CallGraph:
             counts = not ev.batched and (mod.is_context or pos in in_loop)
             self.units[_key(mod, ev.klass, ev.method)].costs.append(Cost(
                 1, mod.loop_depth[pos] if counts else 0, f"{ev.fname}()",
-                mod.path, ev.node.lineno))
+                mod.path, ev.node.lineno,
+                1 if pos in easy else None))
         spans = [(m.node.lineno, m.node.end_lineno or 0, _key(mod, k, m))
                  for k in mod.models + mod.other_classes
                  for m in k.methods.values()]
@@ -117,7 +134,8 @@ class CallGraph:
                     self.units[key].costs.append(Cost(
                         SEVERITY_COST[f.severity],
                         mod.loop_depth.get((f.line, f.offset), 0),
-                        f"{f.code} {f.name}", f.path, f.line))
+                        f"{f.code} {f.name}", f.path, f.line,
+                        0 if f.easy else None))
 
     def _add_calls(self, mod: ModuleCtx) -> None:
         batched = {id(ev.node) for ev in mod.query_events if ev.batched}
@@ -188,6 +206,9 @@ class CallGraph:
                 if key == root:
                     own += value
                 contributors.append((value, nesting, key, cost))
+        score = sum(c[0] for c in contributors)
+        after = sum(cost.after(reached[key].nesting)
+                    for _value, _nesting, key, cost in contributors)
         contributors.sort(key=lambda c: (-c[0], c[3].path, c[3].line))
         # several overrides: point at the first one in the linted code
         mod, method = next(s for s in self.units[root].sites
@@ -195,7 +216,8 @@ class CallGraph:
         return {
             "method": display_name(root), "path": mod.path,
             "line": method.node.lineno,
-            "score": sum(c[0] for c in contributors), "own": own,
+            "score": score, "solvable": solvable(score, after),
+            "after": after, "own": own,
             "top": [self.contribution(reached, *c) for c in contributors[:3]],
         }
 
@@ -207,7 +229,8 @@ class CallGraph:
         while caller:
             chain.append(display_name(caller))
             caller = reached[caller].caller
-        return {"cost": value, "loops": nesting, "what": cost.label,
+        return {"cost": value, "after": cost.after(reached[key].nesting),
+                "loops": nesting, "what": cost.label,
                 "path": cost.path, "line": cost.line, "chain": chain[::-1]}
 
 

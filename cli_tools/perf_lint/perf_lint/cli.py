@@ -139,7 +139,8 @@ def score_main(argv: list[str]) -> int:
                              "all with --json)")
     parser.add_argument("--json", dest="format", action="store_const",
                         const="scores", help="only the scores, as "
-                        '{"model.method": integer}')
+                        '{"model.method": {"score": integer, '
+                        '"solvable": percent}}')
     parser.add_argument("--fields", metavar="NAMES",
                         help="with model.method: comma-separated fields read "
                              "or written")
@@ -178,13 +179,15 @@ def _print_scores(results: dict[str, Any], args: argparse.Namespace) -> None:
     color = sys.stdout.isatty() and not args.no_color
     ranking = results.get("")  # no method given
     if args.format == "scores":
+        nothing = {"score": 0, "solvable": 0}
         # write() without --fields: its most expensive field
-        scores = {s["method"]: s["score"] for s in ranking[:args.top or None]} \
+        shown = {s["method"]: s for s in ranking[:args.top or None]} \
             if ranking is not None else {
-                target: max((row["score"] for row in result), default=0)
-                if isinstance(result, list) else result["score"]
+                target: (result or [nothing])[0]
+                if isinstance(result, list) else result
                 for target, result in results.items()}
-        print(json.dumps(scores, indent=2))
+        print(json.dumps({target: {key: result[key] for key in nothing}
+                          for target, result in shown.items()}, indent=2))
     elif args.format == "json":
         shown = {target: result[:top] if isinstance(result, list) else result
                  for target, result in results.items()}

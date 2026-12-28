@@ -29,7 +29,9 @@ WHY = {
     "ondelete checks": "@api.ondelete methods",
 }
 SCORE_LEGEND = ("Score: 1 per query, x10 for each loop around it. It ranks "
-                "code, it does not count real queries.")
+                "code, it does not count real queries.\n"
+                "Solvable: the share of it that the easy fixes (S4-5) would "
+                "remove, and what is left.")
 PRIORITIES = ("fix now", "plan", "quick win", "low")
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 
@@ -82,11 +84,18 @@ def _rest(score: int, costs: list[dict[str, Any]], indent: str) -> None:
         print(f"{indent}{rest:>6}  the rest, in smaller parts")
 
 
+def _solvable(result: dict[str, Any]) -> str:
+    if result["after"] == result["score"]:
+        return "no easy fix found"
+    return f"{result['solvable'] or '<1'}% solvable (-> {result['after']})"
+
+
 def render_scores(scores: list[dict[str, Any]], total: int,
                   color: bool) -> None:
     for s in scores:
         print(f"{_c(BOLD, s['method'], color)}  score {s['score']}, "
-              f"own code {s['own']}  {_display(s['path'])}:{s['line']}")
+              f"own code {s['own']}, {_solvable(s)}  "
+              f"{_display(s['path'])}:{s['line']}")
         _render_costs(s["top"], s["method"], "", color)
         _rest(s["score"], s["top"], "")
         print()
@@ -133,15 +142,17 @@ def render_targets(results: dict[str, Any], top: int | None,
                    color: bool) -> None:
     """{model.method: a flow, or the ranking of its fields}"""
     if len(results) > 1:
-        print(f"{'SCORE':>8}  METHOD")
+        print(f"{'SCORE':>8} {'SOLVABLE':>8}  METHOD")
         for target, result in results.items():
             if isinstance(result, dict):
-                print(f"{result['score']:>8}  {target}")
+                print(f"{result['score']:>8} {result['solvable']:>7}%  "
+                      f"{target}")
             elif result:
-                print(f"{'<=' + str(result[0]['score']):>8}  {target}, "
+                print(f"{'<=' + str(result[0]['score']):>8} "
+                      f"{result[0]['solvable']:>7}%  {target}, "
                       f"depending on the field written")
             else:
-                print(f"{'-':>8}  {target}: no writable field")
+                print(f"{'-':>8} {'-':>8}  {target}: no writable field")
         print()
     for target, result in results.items():
         if isinstance(result, dict):
@@ -155,7 +166,7 @@ def render_targets(results: dict[str, Any], top: int | None,
 def _render_flow(flow: dict[str, Any], color: bool) -> None:
     fields = f" ({', '.join(flow['fields'])})" if flow["fields"] else ""
     print(f"{_c(BOLD, flow['method'] + fields, color)}  "
-          f"score {flow['score']}")
+          f"score {flow['score']}, {_solvable(flow)}")
     for group in flow["groups"]:
         if not group["score"]:
             continue
@@ -187,11 +198,13 @@ def _render_field_ranking(method: str, rows: list[dict[str, Any]],
     base = rows[-1]["score"]  # sorted: what the cheapest field pays too
     print(f"Writing any field costs at least {base}; ADDS is what the field "
           f"itself is responsible for.\n")
-    print(f"{'SCORE':>8} {'ADDS':>6}  {'FIELD':<32} BESIDES OWN CODE")
+    print(f"{'SCORE':>8} {'SOLVABLE':>8} {'ADDS':>6}  "
+          f"{'FIELD':<32} BESIDES OWN CODE")
     for row in rows[:top]:
         parts = ", ".join(f"{g['why']} {g['score']}" for g in row["groups"]
                           if g["why"] != "own code" and g["score"])
-        print(f"{row['score']:>8} {'+' + str(row['score'] - base):>6}  "
+        print(f"{row['score']:>8} {row['solvable']:>7}% "
+              f"{'+' + str(row['score'] - base):>6}  "
               f"{row['field']:<32} {parts or '-'}")
     print(f"\n{len(rows[:top])} of {len(rows)} writable field(s)")
 

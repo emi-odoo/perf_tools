@@ -26,11 +26,14 @@ class Finding:
     offset: int = 0  # ast col_offset: `col` in bytes, from 0
 
     @property
+    def easy(self) -> bool:
+        return self.solvability >= 4
+
+    @property
     def priority(self) -> str:
         if self.gravity >= 4:
-            return "fix now" if self.solvability >= 4 else "plan"
-        return "quick win" if self.gravity >= 2 and self.solvability >= 4 \
-            else "low"
+            return "fix now" if self.easy else "plan"
+        return "quick win" if self.gravity >= 2 and self.easy else "low"
 
     def sort_key(self) -> tuple[str, int, int, str]:
         return (self.path, self.line, self.col, self.code)

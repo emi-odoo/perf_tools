@@ -1510,6 +1510,51 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual([(s["method"], s["score"]) for s in scores],
                          [("ctx.order.post_all", 100)])
 
+    #: (code, the same once its easy findings are fixed, solvable %)
+    EASY_FIXES = [
+        # one query is left, still in the loop of the caller
+        ("for x in self:\n        self.search([('a', '=', x.a)])",
+         "self.search([('a', 'in', self.ids)])", 90),
+        ("for x in self:\n        for y in x:\n"
+         "            self.search([('a', '=', y.a)])",
+         "self.search([('a', 'in', self.ids)])", 99),
+        # not a query: nothing is left of the finding
+        ("return len(self.search([('a', '=', 1)]))",
+         "return self.search_count([('a', '=', 1)])", 75),
+        # S3, accepted, or sharing its position with an S3
+        ("for x in self:\n        self.search([('a', '>', x.a)])", None, 0),
+        ("for x in self:\n"
+         "        self.search([('a', '=', x.a)])  # noqa: SD101", None, 0),
+        ("for x in self:\n"
+         "        self.search([('a', '=', x.a)]).unlink()", None, 0),
+    ]
+
+    def test_solvable_is_what_the_fix_removes(self):
+        caller = ("def run(self):\n    for x in self:\n"
+                  "        x._find()\n\ndef _find(self):\n    ")
+        for body, fixed, percent in self.EASY_FIXES:
+            for target in ((), ("my.order.run",)):
+                with self.subTest(body=body, target=target):
+                    before = self.solvable(caller + body, target)
+                    after = self.solvable(caller + (fixed or body), target)
+                    self.assertEqual(before["solvable"], percent)
+                    self.assertEqual(before["after"], after["score"])
+
+    @staticmethod
+    def solvable(body, target):
+        with tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(tmp, "models.py", HEADER + (
+                "class Order(models.Model):\n"
+                '    _name = "my.order"\n'
+                "    a = fields.Integer(index=True)\n\n"
+                + textwrap.indent(body, "    ") + "\n"))
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                main(["score", *target, tmp, "--format", "json"])
+        result = json.loads(out.getvalue())
+        return result if target else next(
+            s for s in result if s["method"] == "my.order.run")
+
     def test_text_output_and_top(self):
         with tempfile.TemporaryDirectory() as tmp:
             AddonsPathTests._write(tmp, "m.py", """
@@ -2391,6 +2436,11 @@ class ScoreDiscoveryTests(unittest.TestCase):
         self.assertIn("no addons path found", self.err)
 
 
+def only_scores(out):
+    return {method: result["score"]
+            for method, result in json.loads(out.getvalue()).items()}
+
+
 class FlowScoreTests(unittest.TestCase):
     """`perf-lint score model.method`: ORM side effects included."""
 
@@ -2734,12 +2784,14 @@ class FlowScoreTests(unittest.TestCase):
             ).replace("QUERY", self.QUERY) + "".join(
                 f"\n    def m{i}(self):\n        self._find()\n"
                 for i in range(25)))
-            self.assertEqual(scores("my.order.run"), {"my.order.run": 10})
+            run = {"score": 10, "solvable": 0}
+            self.assertEqual(scores("my.order.run"), {"my.order.run": run})
             # without --fields, the most expensive one
             self.assertEqual(scores("my.order.run,my.order.write"),
-                             {"my.order.run": 10, "my.order.write": 2})
+                             {"my.order.run": run,
+                              "my.order.write": {"score": 2, "solvable": 0}})
             self.assertEqual(len(scores()), 28)  # not cut at 20
-            self.assertEqual(scores("--top", "1"), {"my.order.run": 10})
+            self.assertEqual(scores("--top", "1"), {"my.order.run": run})
 
     def test_cache(self):
         def score(*args):
@@ -2755,7 +2807,7 @@ class FlowScoreTests(unittest.TestCase):
                     unittest.mock.patch("perf_lint.runner.analyze_file", spy):
                 self.assertEqual(main([
                     "score", *args, app, "--addons-path", tmp, "--json"]), 0)
-            return json.loads(out.getvalue()), sorted(
+            return only_scores(out), sorted(
                 p for p in parsed if "manifest" not in p)
 
         def write(name, body, model="my.order"):
@@ -2840,7 +2892,7 @@ class FlowScoreTests(unittest.TestCase):
                 self.assertEqual(main([
                     "score", *args, os.path.join(root, "app"),
                     "--addons-path", root, "--json"]), 0)
-            return json.loads(out.getvalue()), sorted(
+            return only_scores(out), sorted(
                 p for p in parsed if "manifest" not in p)
 
         lib = HEADER + f"""class Order(models.Model):
@@ -2904,8 +2956,7 @@ class Portal(http.Controller):
                     self.assertEqual(main([
                         "score", "my.order.run", "--json",
                         os.path.join(tmp, "models.py")]), 0)
-                self.assertEqual(json.loads(out.getvalue()),
-                                 {"my.order.run": 1})
+                self.assertEqual(only_scores(out), {"my.order.run": 1})
                 self.assertTrue(os.listdir(folder))
                 for name in os.listdir(folder):
                     AddonsPathTests._write(folder, name, "not a pickle")
@@ -2955,11 +3006,13 @@ class Portal(http.Controller):
                     contextlib.redirect_stderr(io.StringIO()):
                 main(["score", "my.order.run,my.order.write", tmp])
         out = stdout.getvalue()
-        self.assertRegex(out, r"SCORE  METHOD\n +10  my.order.run\n"
-                              r" +<=2  my.order.write")
+        self.assertRegex(out, r"SCORE SOLVABLE  METHOD\n"
+                              r" +10 +0%  my.order.run\n"
+                              r" +<=2 +0%  my.order.write")
+        self.assertIn("score 10, no easy fix found", out)
         self.assertIn("own code (100%)", out)
         self.assertIn("via my.order._find\n", out)
-        self.assertRegex(out, r"2 +\+0  a ")
+        self.assertRegex(out, r"2 +0% +\+0  a ")
 
     def test_unknown_targets_exit_2(self):
         for target, args in (("my.nope.write", ()), ("my.order.nope", ()),

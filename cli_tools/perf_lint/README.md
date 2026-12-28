@@ -139,9 +139,10 @@ counted at the end of the report and present in the JSON:
 | **G1** | low | low |
 
 The two are never multiplied: a problem nobody can fix must not look like a
-trivial one. They do not change `severity`, the exit code or
-`perf-lint score`. The source cannot tell 3 records from 3 million, so check
-the size of the table before a big refactoring.
+trivial one. They do not change `severity`, the exit code or the score of
+`perf-lint score`, which shows next to it how much of it is
+[solvable](#scoring-methods). The source cannot tell 3 records from 3 million,
+so check the size of the table before a big refactoring.
 
 ### Which findings to look at first
 
@@ -161,7 +162,7 @@ Sampled on Odoo Community 19.0; not every hit was read.
 ```bash
 perf-lint score my_addon/                       # the 20 most expensive methods
 perf-lint score my_addon/ --top 0 --format json # all of them, with the details
-perf-lint score my_addon/ --json                # all of them, only the scores
+perf-lint score my_addon/ --json                # all of them, score and solvable %
 perf-lint score my_addon/ --addons-path ~/odoo/addons,~/enterprise
                                                 # follow calls into core too
 ```
@@ -172,7 +173,7 @@ each loop crossed on the way** (up to ×1000). A clean helper running one
 `search()` and a clean loop calling it have no finding, but score 10:
 
 ```
-my.order.confirm  score 10, own code 0  models/order.py:12
+my.order.confirm  score 10, own code 0, no easy fix found  models/order.py:12
     10  search() in a loop  models/order.py:20
         via my.order._helper
 ```
@@ -181,6 +182,22 @@ my.order.confirm  score 10, own code 0  models/order.py:12
 costs, each with the calls that lead there (`via`, where `.name` is a method of
 the same model as the one before). A query, write or flush costs 1; any other
 finding adds 1 (info), 3 (warning) or 10 (error).
+
+**Solvable** is the share of the score that fixing the easy findings (S4 and
+S5) would remove. The number after the arrow is the score left:
+
+```
+my.order.close  score 100, own code 0, 90% solvable (-> 10)
+```
+
+- Fixing a query in a loop leaves one query, and the loops of the callers.
+- "No easy fix found" (0 in JSON and in the tables) does not mean unsolvable: a
+  clean helper called in a loop, as above, has no finding, so nothing says how
+  hard it is to fix.
+- Dependencies are not linted, so their cost counts as not solvable.
+- It is an estimate, like the score: it takes every loop as 10 iterations.
+
+How the score is counted:
 
 - All overrides of a method are merged, since they all run.
 - Each method counts once, by its shortest call chain, up to 5 calls away.
@@ -197,26 +214,33 @@ folder named `score` must be linted as `./score`.
 
 ### Scores for scripts and CI
 
-`--json` prints one integer per method and nothing else on stdout, always in
-the same shape:
+`--json` prints the score and the solvable % of each method and nothing else on
+stdout, always in the same shape:
 
 ```bash
-$ perf-lint score sale.order.write,sale.order.action_confirm --json
+$ perf-lint score my.order.close,my.order.confirm --json
 {
-  "sale.order.write": 364,
-  "sale.order.action_confirm": 4367
+  "my.order.close": {
+    "score": 100,
+    "solvable": 90
+  },
+  "my.order.confirm": {
+    "score": 10,
+    "solvable": 0
+  }
 }
-$ perf-lint score sale.order.write --fields state --json | jq '.["sale.order.write"]'
-218
+$ perf-lint score my.order.close --json | jq '.["my.order.close"].score'
+100
 ```
 
-- `write` and `web_save` without `--fields` give the score of their most
-  expensive field.
+- `write` and `web_save` without `--fields` give the numbers of their
+  most expensive field.
 - Without a method, all of those with a cost are listed, unless `--top` is
   given.
 - An unknown method exits with code 2 and prints nothing on stdout. The score
   itself never changes the exit code: the threshold is up to your script.
-- `--format json` has the queries behind each score.
+- `--format json` has the queries behind each score, and `after`: what is left
+  of each once the easy fixes are done.
 
 ### Cache
 
@@ -298,7 +322,8 @@ a visible call, grouped by reason:
   listed at the end: a low score with many of them proves little.
 - Not covered: `onchange`, `web_read_group`, access rules, Studio fields.
 
-Reading the output, for `sale.order.write --fields state`:
+Reading the output, for `sale.order.write --fields state` (the solvable % is
+left out of these examples):
 
 ```
 sale.order.write (state)  score 218
@@ -333,9 +358,9 @@ Read `ADDS` first: it tells which fields are worth optimising. Then:
 - **Confirm with Odoo's profiler** before a big change: the scores were not
   compared with real query counts yet.
 
-Several methods, separated by commas, start with a table of their scores.
-`--fields` then applies to all of them. In JSON, one method gives its result
-alone, several give `{"model.method": result}`.
+Several methods, separated by commas, start with a table of their scores and
+solvable %. `--fields` then applies to all of them. In JSON, one method gives
+its result alone, several give `{"model.method": result}`.
 
 An unknown model, method or field exits with code 2, before any output.
 

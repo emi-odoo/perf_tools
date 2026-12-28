@@ -12,7 +12,7 @@ from typing import Any, Iterable
 
 from .astutils import const_str
 from .model import FieldAccess, FieldDecl, Finding, Project
-from .score import CallGraph, Cost, Key, display_name
+from .score import CallGraph, Cost, Key, display_name, solvable
 
 #: (model name, field name)
 FieldKey = tuple[str, str]
@@ -454,14 +454,18 @@ class _Flow:
         for group, cost in self.extra:
             nesting, value = cost.at(0)
             groups[group].append({
-                "cost": value, "loops": nesting, "what": cost.label,
+                "cost": value, "after": value, "loops": nesting,
+                "what": cost.label,
                 "path": "", "line": 0, "chain": []})
         unknown = sum(fields_ is None for key in reached
                       for _m, _n, fields_, _l in graph.writes.get(key, ()))
+        score, after = (sum(c[k] for costs in groups.values() for c in costs)
+                        for k in ("cost", "after"))
         return {
             "method": display_name((self.model, method)),
             "fields": fields,
-            "score": sum(c["cost"] for g in groups.values() for c in g),
+            "score": score, "solvable": solvable(score, after),
+            "after": after,
             "groups": sorted(({
                 "why": why, "note": self.notes.get(why, ""),
                 "score": sum(c["cost"] for c in costs),
