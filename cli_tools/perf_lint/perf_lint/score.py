@@ -93,6 +93,9 @@ def _key(mod: ModuleCtx, klass: ModelClass | None,
 
 
 class CallGraph:
+    #: listed per method or group, None for all (--costs)
+    max_costs: int | None = 3
+
     def __init__(self, project: Project, findings: list[Finding]) -> None:
         self.units: dict[Key, Unit] = defaultdict(Unit)
         self.parents = project.parents
@@ -231,7 +234,8 @@ class CallGraph:
         # several overrides: point at the first one in the linted code
         mod, method = next(s for s in self.units[root].sites
                            if not s[0].is_context)
-        top = [self.contribution(reached, *c) for c in contributors[:3]]
+        top = [self.contribution(reached, *c)
+               for c in contributors[:self.max_costs]]
         add_gains(top, score)
         return {
             "method": display_name(root), "path": mod.path,

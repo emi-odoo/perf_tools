@@ -95,6 +95,7 @@ Everything needed to find a problem, fix it and check the fix. Pass
 | What is wrong in this addon? | `perf-lint my_addon/ --format json` |
 | Which methods cost the most, and which lines cause it? | `perf-lint score my_addon/ --top 0 --format json` |
 | Why is this method expensive? | `perf-lint score sale.order.action_confirm my_addon/ --format json` |
+| What are all of its costs, not only the three biggest? | `perf-lint score sale.order.action_confirm my_addon/ --costs 0 --format json` |
 | What does writing this field trigger? | `perf-lint score sale.order.write my_addon/ --fields state --format json` |
 | Only the numbers, to compare before and after | `perf-lint score my_addon/ --json` |
 | What does SD101 mean, and how is it fixed? | `perf-lint --explain SD101` |
@@ -138,7 +139,8 @@ Everything needed to find a problem, fix it and check the fix. Pass
 - `score model.method --format json`: one object, its costs in `groups[].top`.
   `write`, `web_save` and `web_save_multi` without `--fields` give a list
   instead, one entry per field. Several methods give `{"model.method": result}`.
-- Only the three biggest costs are listed, per method or per group.
+- Only the three biggest costs are listed, per method or per group. `--costs 0`
+  lists them all: use it on one method, the output is long on a whole addon.
 
 **Do not conclude too much**
 
@@ -175,6 +177,7 @@ Everything needed to find a problem, fix it and check the fix. Pass
 | `MODEL.METHOD[,...]` before the paths | explain these methods, ORM side effects included, instead of ranking all of them |
 | `--fields NAMES` | with `MODEL.METHOD`: comma-separated fields read or written |
 | `--top N` | methods (or fields) to show, 0 for all (default 20, or all with `--json`) |
+| `--costs N` | costs to list per method, or per group with `MODEL.METHOD`, 0 for all (default 3); no effect with `--json` |
 | `--json` | only `{"model.method": {"score": integer, "solvable": percent}}`; not the same as `--format json`, which has the details |
 
 `.git`, `__pycache__`, `node_modules`, `.venv` and `venv` directories are
@@ -238,6 +241,7 @@ Sampled on Odoo Community 19.0; not every hit was read.
 ```bash
 perf-lint score my_addon/                       # the 20 most expensive methods
 perf-lint score my_addon/ --top 0 --format json # all of them, with the details
+perf-lint score my_addon/ --costs 10            # the 10 biggest costs of each, not 3
 perf-lint score my_addon/ --json                # all of them, score and solvable %
 perf-lint score my_addon/ --addons-path ~/odoo/addons,~/enterprise
                                                 # follow calls into core too
@@ -255,9 +259,10 @@ my.order.confirm  score 10, own code 0, no easy fix found  models/order.py:12
 ```
 
 `own code` is the method alone; the lines below it are its three biggest
-costs, each with the calls that lead there (`via`, where `.name` is a method of
-the same model as the one before). A query, write or flush costs 1; any other
-finding adds 1 (info), 3 (warning) or 10 (error).
+costs (`--costs N` for more, 0 for all), each with the calls that lead there
+(`via`, where `.name` is a method of the same model as the one before). A
+query, write or flush costs 1; any other finding adds 1 (info), 3 (warning) or
+10 (error).
 
 **Solvable** is the share of the score that fixing the easy findings (S4 and
 S5) would remove. The number after the arrow is the score left:

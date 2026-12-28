@@ -472,7 +472,7 @@ class _Flow:
                 "why": why, "note": self.notes.get(why, ""),
                 "score": sum(c["cost"] for c in costs),
                 "top": sorted(costs, key=lambda c: (
-                    -c["cost"], c["path"], c["line"]))[:3],
+                    -c["cost"], c["path"], c["line"]))[:graph.max_costs],
             } for why, costs in groups.items()), key=lambda g: -g["score"]),
             "unresolved": {
                 "depends": sorted(path for model in self.models

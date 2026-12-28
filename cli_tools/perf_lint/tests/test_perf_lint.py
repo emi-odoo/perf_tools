@@ -1613,6 +1613,17 @@ class ScoreTests(unittest.TestCase):
                                          r" +via one\n")
         self.assertIn("1 of 2 method(s)", out.getvalue())
 
+    def test_costs(self):
+        body = "def run(self):\n" + "".join(
+            f"    self.search([('a', '=', {i})])\n" for i in range(5))
+        for args, count in ((), 3), (("--costs", "4"), 4), (("--costs", "0"), 5):
+            with self.subTest(args=args):
+                ranked, = self.solvable(body, ["--top", "0", *args])
+                flow = self.solvable(body, ["my.order.run", *args])
+                for result in ranked, flow["groups"][0]:
+                    self.assertEqual(result["score"], 5)
+                    self.assertEqual(len(result["top"]), count)
+
 
 class DeclarationMergeTests(unittest.TestCase):
     """A field redefined or inherited keeps the attributes it already had."""

@@ -137,6 +137,9 @@ def score_main(argv: list[str]) -> int:
     parser.add_argument("--top", type=int, metavar="N",
                         help="methods to show, 0 for all (default: 20, or "
                              "all with --json)")
+    parser.add_argument("--costs", type=int, default=3, metavar="N",
+                        help="costs to list per method, or per group with a "
+                             "model.method, 0 for all (default: 3)")
     parser.add_argument("--json", dest="format", action="store_const",
                         const="scores", help="only the scores, as "
                         '{"model.method": {"score": integer, '
@@ -164,6 +167,7 @@ def score_main(argv: list[str]) -> int:
     context_dirs = context_addon_dirs(args.paths, context, auto_install=True) \
         if context else []
     graph = cache.graph(args.paths, excludes, cfg, context_dirs, args.plugin)
+    graph.max_costs = args.costs or None
     try:
         results = _score_targets(targets, fields, graph) \
             if targets else {"": score_methods(graph)}
