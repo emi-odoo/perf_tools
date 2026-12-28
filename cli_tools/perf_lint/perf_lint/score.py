@@ -58,10 +58,10 @@ class Cost:
         nesting = min(nesting, MAX_NESTING)
         return nesting, self.base * LOOP_FACTOR ** nesting
 
-    def after(self, nesting: int) -> int:
+    def after(self, nesting: int, single: bool = False) -> int:
         """The cost at() gives, once its finding is fixed."""
         if not self.solvability:
-            return self.at(nesting)[1]
+            return self.at(nesting, single)[1]
         return self.left * LOOP_FACTOR ** min(nesting, MAX_NESTING)
 
 
@@ -262,7 +262,8 @@ class CallGraph:
         own = sum(value for value, _n, key, _c in contributors if key == root)
         score = sum(c[0] for c in contributors)
         easy = summary(score, [
-            (value, cost.after(reached[key].nesting), cost.solvability)
+            (value, cost.after(reached[key].nesting, reached[key].single),
+             cost.solvability)
             for value, _nesting, key, cost in contributors])
         contributors.sort(key=lambda c: (-c[0], c[3].path, c[3].line))
         # several overrides: point at the first one in the linted code
@@ -303,7 +304,8 @@ class CallGraph:
         while caller:
             chain.append(display_name(caller))
             caller = reached[caller].caller
-        return {"cost": value, "after": cost.after(reached[key].nesting),
+        where = reached[key]
+        return {"cost": value, "after": cost.after(where.nesting, where.single),
                 "solvability": cost.solvability or None,
                 "loops": nesting, "what": cost.label,
                 "path": cost.path, "line": cost.line, "chain": chain[::-1]}

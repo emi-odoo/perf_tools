@@ -1474,6 +1474,40 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(self.score(body), {})
         self.assertEqual(lint_model(body)[0], [])
 
+    def test_no_gain_without_a_finding(self):
+        """The loop over self of a dependency, called on one record."""
+        source = HEADER + textwrap.dedent("""
+            class Order(models.Model):
+                _name = "my.order"
+
+                def run(self):
+                    for order in self:
+                        order._ctx_each()
+        """)
+        dependency = HEADER + textwrap.dedent("""
+            class Order(models.Model):
+                _name = "my.order"
+
+                def _ctx_each(self):
+                    for order in self:
+                        order.search([("a", "=", 1)])
+        """)
+        with tempfile.TemporaryDirectory() as tmp, \
+                tempfile.TemporaryDirectory() as ctx:
+            AddonsPathTests._write(tmp, "models.py", source)
+            AddonsPathTests._write(ctx, "models.py", dependency)
+            for target in ([], ["my.order.run"]):
+                with self.subTest(target=target):
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        main(["score", *target, tmp, "--addons-path", ctx,
+                              "--format", "json"])
+                    result = json.loads(out.getvalue())
+                    [cost] = (result["groups"][0] if target
+                              else result[0])["top"]
+                    self.assertEqual(
+                        (cost["cost"], cost["after"], cost["gain"]),
+                        (10, 10, 0))
+
     def test_by_line(self):
         source = HEADER + textwrap.dedent("""
             class Order(models.Model):

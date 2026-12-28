@@ -75,7 +75,7 @@ class MethodInfo:
     constrains: list[str] = dc_field(default_factory=list)
     is_compute: bool = False
     is_ondelete: bool = False
-    is_single: bool = False  # starts with self.ensure_one()
+    is_single: bool = False  # calls self.ensure_one()
 
 
 @dataclass
