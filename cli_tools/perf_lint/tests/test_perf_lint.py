@@ -1479,6 +1479,27 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(self.score(body), {})
         self.assertEqual(lint_model(body)[0], [])
 
+    def test_raise_caught_in_the_loop_is_counted(self):
+        query = 'raise ValueError(self.env["my.tag"].search([("a", "=", 1)]))'
+        inside = f"""
+            def check(self):
+                for order in self:
+                    try:
+                        {query}
+                    except ValueError:
+                        pass
+        """
+        outside = f"""
+            def check(self):
+                try:
+                    for order in self:
+                        {query}
+                except ValueError:
+                    pass
+        """
+        self.assertEqual(codes(lint_model(inside)[0]), ["SD101"])
+        self.assertEqual(lint_model(outside)[0], [])
+
     def test_no_gain_without_a_finding(self):
         """The loop over self of a dependency, called on one record."""
         source = HEADER + textwrap.dedent("""

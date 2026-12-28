@@ -107,6 +107,8 @@ class FuncScanner(ast.NodeVisitor):
         self.loops: list[ast.AST] = []
         #: how many of `loops` are over self
         self.self_loops = 0
+        #: in a try inside a loop: a raise may not end that loop
+        self.caught = False
         #: per-record lambda -> the recordset it runs over
         self.lambda_loops: dict[ast.Lambda, ast.expr] = {}
         #: name -> the browse(loop variable) call it was assigned from
@@ -123,7 +125,19 @@ class FuncScanner(ast.NodeVisitor):
         super().visit(node)
 
     def visit_Raise(self, node: ast.Raise) -> None:
-        """Not scanned: it ends the loops, so it never runs once per record."""
+        """Not scanned: it ends the loops, so it never runs once per record,
+        unless it is caught inside one."""
+        if self.caught:
+            self.generic_visit(node)
+
+    def visit_Try(self, node: ast.Try) -> None:
+        before = self.caught
+        self.caught = before or bool(self.loops and node.handlers)
+        for stmt in node.body:
+            self.visit(stmt)
+        self.caught = before
+        for part in [*node.handlers, *node.orelse, *node.finalbody]:
+            self.visit(part)
 
     def _field(self, model: str | None, name: str) -> FieldInfo:
         info = self.project.field_info(model, name)

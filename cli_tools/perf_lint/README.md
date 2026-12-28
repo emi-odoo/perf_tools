@@ -306,7 +306,8 @@ How the score is counted:
   a loop variable, a Many2one of it, `search(limit=1)`, `ensure_one()`. So in
   `for order in self: order.close()`, the `for order in self` of `close()` is
   free, and so is fixing it, as long as `close()` is called one by one.
-- What is inside a `raise` is not counted: it ends the loop.
+- What is inside a `raise` is not counted: it ends the loop, unless a `try` in
+  the loop may catch it.
 - Each method counts once, by its shortest call chain, up to 5 calls away.
 - Loops accepted with `# noqa`, `--ignore` or a chunked `create([...])` do
   not multiply, and `@ormcache` methods are not followed.
