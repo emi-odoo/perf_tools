@@ -1385,6 +1385,44 @@ class ScoreTests(unittest.TestCase):
             return self.env["my.tag"].search([("a", "=", 1)])
     """
 
+    def test_transaction_hooks_are_not_counted(self):
+        scores = self.score(self.HELPER + """
+        def decorated(self):
+            for order in self:
+                @self.env.cr.postcommit.add
+                def notify():
+                    order._helper()
+                    self.env["my.tag"].search([("a", "=", 1)])
+
+        def named(self):
+            def notify():
+                self._helper()
+            self.env.cr.precommit.add(notify)
+
+        def anonymous(self):
+            self.env.cr.postrollback.add(lambda: self._helper())
+
+        def called(self):
+            def find():
+                return self._helper()
+            seen = set()
+            seen.add(find)
+            return find()
+        """)
+        self.assertEqual(
+            {name: s["score"] for name, s in scores.items()},
+            {"my.order._helper": 1, "my.order.called": 1})
+
+    def test_transaction_hooks_are_still_linted(self):
+        findings, _ = lint_model("""
+            def run(self):
+                @self.env.cr.postcommit.add
+                def notify():
+                    for ticket in self:
+                        self.env["my.tag"].search([("a", "=", ticket.id)])
+        """, select=["SD101"])
+        self.assertEqual(codes(findings), ["SD101"])
+
     def test_clean_helper_called_in_a_loop_is_multiplied(self):
         scores = self.score(self.HELPER + """
         def once(self):

@@ -12,8 +12,8 @@ from typing import Any, Iterable
 
 from .astutils import const_str
 from .model import FieldAccess, FieldDecl, Finding, Project
-from .score import (CallGraph, Cost, Edge, Key, add_gains, display_name,
-                    summary)
+from .score import (CallGraph, Cost, Edge, Key, _in_hook, add_gains,
+                    display_name, summary)
 
 #: (model name, field name)
 FieldKey = tuple[str, str]
@@ -64,6 +64,7 @@ class FlowGraph(CallGraph):
                 self.accesses[owner, access.method.name].append(access)
             for call in mod.calls:
                 if call.model and not call.is_super \
+                        and not _in_hook(mod, call.node.lineno) \
                         and call.name in ("write", "create"):
                     owner = (call.klass.owner(mod.path) if call.klass
                              else mod.path)
