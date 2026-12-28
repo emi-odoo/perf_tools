@@ -187,15 +187,26 @@ finding adds 1 (info), 3 (warning) or 10 (error).
 S5) would remove. The number after the arrow is the score left:
 
 ```
-my.order.close  score 100, own code 0, 90% solvable (-> 10)
+my.order.close  score 101, own code 1, 89% solvable (-> 11)  models/order.py:30
+   100  search() in 2 nested loops  models/order.py:41  fix: -89%, S4
+        via my.order._find
+     1  search()  models/order.py:33
 ```
+
+**Fix** is the share of the method's score that fixing this line alone would
+remove, with its [solvability](#gravity-and-solvability). Hard fixes have one
+too (`fix: -89%, S2`), to tell whether a refactoring is worth it, but only the
+easy ones count as solvable. A line without `fix` has no finding.
 
 - Fixing a query in a loop leaves one query, and the loops of the callers.
 - "No easy fix found" (0 in JSON and in the tables) does not mean unsolvable: a
   clean helper called in a loop, as above, has no finding, so nothing says how
   hard it is to fix.
 - Dependencies are not linted, so their cost counts as not solvable.
-- It is an estimate, like the score: it takes every loop as 10 iterations.
+- It is an estimate, like the score: it takes every loop as 10 iterations. -90%
+  of the score is not 90% less time.
+- Loops stop counting after three, so `fix: -0%` is a real fix, hidden by the
+  loops of the callers: look at its gain in the method it is in.
 
 How the score is counted:
 
@@ -221,8 +232,8 @@ stdout, always in the same shape:
 $ perf-lint score my.order.close,my.order.confirm --json
 {
   "my.order.close": {
-    "score": 100,
-    "solvable": 90
+    "score": 101,
+    "solvable": 89
   },
   "my.order.confirm": {
     "score": 10,
@@ -230,7 +241,7 @@ $ perf-lint score my.order.close,my.order.confirm --json
   }
 }
 $ perf-lint score my.order.close --json | jq '.["my.order.close"].score'
-100
+101
 ```
 
 - `write` and `web_save` without `--fields` give the numbers of their
@@ -239,8 +250,10 @@ $ perf-lint score my.order.close --json | jq '.["my.order.close"].score'
   given.
 - An unknown method exits with code 2 and prints nothing on stdout. The score
   itself never changes the exit code: the threshold is up to your script.
-- `--format json` has the queries behind each score, and `after`: what is left
-  of each once the easy fixes are done.
+- `--format json` has more. For each method: `after`, the score left once its
+  `easy_fixes` (how many there are) are done. For each query behind the score:
+  `gain`, the % of the score that fixing it alone removes, `after`, the cost it
+  leaves, and `solvability`, `null` when there is no finding to fix.
 
 ### Cache
 
@@ -322,8 +335,8 @@ a visible call, grouped by reason:
   listed at the end: a low score with many of them proves little.
 - Not covered: `onchange`, `web_read_group`, access rules, Studio fields.
 
-Reading the output, for `sale.order.write --fields state` (the solvable % is
-left out of these examples):
+Reading the output, for `sale.order.write --fields state` (the solvable %
+and the fixes are left out of these examples):
 
 ```
 sale.order.write (state)  score 218

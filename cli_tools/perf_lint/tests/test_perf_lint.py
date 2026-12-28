@@ -1540,6 +1540,47 @@ class ScoreTests(unittest.TestCase):
                     self.assertEqual(before["solvable"], percent)
                     self.assertEqual(before["after"], after["score"])
 
+    def test_gain_per_line(self):
+        body = ("def run(self):\n    for x in self:\n        x._find()\n"
+                "    self.search([('a', '=', 1)])\n\n"
+                "def _find(self):\n    for x in self:\n"
+                "        self.search([('a', '%s', x.a)])")
+        for target in ((), ("my.order.run",)):
+            for operator, solvability, solvable in (("=", 4, 89), (">", 3, 0)):
+                with self.subTest(target=target, operator=operator):
+                    result = self.solvable(body % operator, target)
+                    lines = result["top"] if not target \
+                        else result["groups"][0]["top"]
+                    # of 101: the hard fix has a gain too, but is not solvable
+                    self.assertEqual(
+                        [(c["cost"], c["after"], c["gain"], c["solvability"])
+                         for c in lines],
+                        [(100, 10, 89, solvability), (1, 1, 0, None)])
+                    self.assertEqual(result["solvable"], solvable)
+
+    def test_easy_fix_hidden_by_deeper_loops(self):
+        source = """
+            def run(env):
+                for a in env:
+                    for b in a:
+                        for c in b:
+                            find(env)
+
+
+            def find(env):
+                for x in range(3):
+                    env["my.tag"].search([("a", "=", x)])
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            AddonsPathTests._write(tmp, "m.py", source)
+            with contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                main(["score", tmp])
+        self.assertRegex(out.getvalue(), r"run  score 1000, own code 0, "
+                                         r"0% solvable \(-> 1000\)")
+        self.assertRegex(out.getvalue(), r"m.py:\d+  fix: -0%, S4\n")
+        self.assertRegex(out.getvalue(), r"m.py:\d+  fix: -90%, S4\n")
+
     @staticmethod
     def solvable(body, target):
         with tempfile.TemporaryDirectory() as tmp:

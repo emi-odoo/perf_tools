@@ -11,6 +11,10 @@ ShapeHit = tuple[ast.expr, "ModelClass | None", "MethodInfo | None"]
 FieldInfo = tuple["str | None", "str | None", bool]
 
 
+#: solvability from which a fix is a known recipe
+EASY = 4
+
+
 @dataclass
 class Finding:
     path: str
@@ -27,7 +31,7 @@ class Finding:
 
     @property
     def easy(self) -> bool:
-        return self.solvability >= 4
+        return self.solvability >= EASY
 
     @property
     def priority(self) -> str:

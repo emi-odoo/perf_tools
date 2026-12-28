@@ -11,7 +11,7 @@ from dataclasses import dataclass, field as dc_field
 from typing import Any, Callable, Sequence
 
 from .constants import QUERY_METHODS
-from .model import Finding, MethodInfo, ModelClass, ModuleCtx, Project
+from .model import EASY, Finding, MethodInfo, ModelClass, ModuleCtx, Project
 from .scanner import scan_module
 
 #: assumed iterations of a loop: its content costs this many times more
@@ -34,8 +34,10 @@ class Cost:
     label: str
     path: str
     line: int
-    #: what an easy fix leaves of it, out of its loops; None: no easy fix
-    left: int | None = None
+    #: of its finding, 0 without one
+    solvability: int = 0
+    #: what a fix leaves of it, out of its loops
+    left: int = 0
 
     def at(self, nesting: int) -> tuple[int, int]:
         """(loops, cost) once called from inside `nesting` loops."""
@@ -43,8 +45,8 @@ class Cost:
         return nesting, self.base * LOOP_FACTOR ** nesting
 
     def after(self, nesting: int) -> int:
-        """The cost at() gives, once the easy fix is done."""
-        if self.left is None:
+        """The cost at() gives, once its finding is fixed."""
+        if not self.solvability:
             return self.at(nesting)[1]
         return self.left * LOOP_FACTOR ** min(nesting, MAX_NESTING)
 
@@ -64,9 +66,23 @@ class Unit:
     calls: list[tuple[Key, int]] = dc_field(default_factory=list)
 
 
-def solvable(score: int, after: int) -> int:
-    """The % of the score that the easy fixes remove."""
-    return 100 * (score - after) // score if score else 0
+def summary(score: int, costs: list[tuple[int, int, int]],
+            ) -> dict[str, int]:
+    """What the easy fixes do to a score; costs: (cost, after, solvability)"""
+    saved = [cost - after for cost, after, solvability in costs
+             if solvability >= EASY]
+    return {"score": score, "solvable": percent(sum(saved), score),
+            "after": score - sum(saved), "easy_fixes": len(saved)}
+
+
+def percent(saved: int, score: int) -> int:
+    return 100 * saved // score if score else 0
+
+
+def add_gains(costs: list[dict[str, Any]], score: int) -> None:
+    """gain: the % of the score that fixing this cost alone removes."""
+    for cost in costs:
+        cost["gain"] = percent(cost["cost"] - cost["after"], score)
 
 
 def _key(mod: ModuleCtx, klass: ModelClass | None,
@@ -103,22 +119,23 @@ class CallGraph:
 
     def _add_costs(self, mod: ModuleCtx, findings: list[Finding]) -> None:
         # a loop the linter accepts (chunking, noqa, --ignore) is not a loop
-        in_loop = {(f.line, f.offset) for f in findings
-                   if f.code.startswith("SD1")}
-        # chained calls share a position: easy only if they all are
-        easy = in_loop - {(f.line, f.offset) for f in findings
-                          if f.code.startswith("SD1") and not f.easy}
+        # chained calls share a position: as hard as the hardest one
+        solvability: dict[tuple[int, int], int] = {}
+        for f in findings:
+            if f.code.startswith("SD1"):
+                pos = f.line, f.offset
+                solvability[pos] = min(f.solvability, solvability.get(pos, 5))
         # the query of super().write() is that of the write() being overridden
         to_super = {id(call.node) for call in mod.calls if call.is_super}
         for ev in mod.query_events:
             if ev.method is None or id(ev.node) in to_super:
                 continue
             pos = (ev.node.lineno, ev.node.col_offset)
-            counts = not ev.batched and (mod.is_context or pos in in_loop)
+            counts = not ev.batched and (mod.is_context or pos in solvability)
             self.units[_key(mod, ev.klass, ev.method)].costs.append(Cost(
                 1, mod.loop_depth[pos] if counts else 0, f"{ev.fname}()",
                 mod.path, ev.node.lineno,
-                1 if pos in easy else None))
+                solvability.get(pos, 0), left=1))
         spans = [(m.node.lineno, m.node.end_lineno or 0, _key(mod, k, m))
                  for k in mod.models + mod.other_classes
                  for m in k.methods.values()]
@@ -135,7 +152,7 @@ class CallGraph:
                         SEVERITY_COST[f.severity],
                         mod.loop_depth.get((f.line, f.offset), 0),
                         f"{f.code} {f.name}", f.path, f.line,
-                        0 if f.easy else None))
+                        f.solvability))
 
     def _add_calls(self, mod: ModuleCtx) -> None:
         batched = {id(ev.node) for ev in mod.query_events if ev.batched}
@@ -207,18 +224,19 @@ class CallGraph:
                     own += value
                 contributors.append((value, nesting, key, cost))
         score = sum(c[0] for c in contributors)
-        after = sum(cost.after(reached[key].nesting)
-                    for _value, _nesting, key, cost in contributors)
+        easy = summary(score, [
+            (value, cost.after(reached[key].nesting), cost.solvability)
+            for value, _nesting, key, cost in contributors])
         contributors.sort(key=lambda c: (-c[0], c[3].path, c[3].line))
         # several overrides: point at the first one in the linted code
         mod, method = next(s for s in self.units[root].sites
                            if not s[0].is_context)
+        top = [self.contribution(reached, *c) for c in contributors[:3]]
+        add_gains(top, score)
         return {
             "method": display_name(root), "path": mod.path,
             "line": method.node.lineno,
-            "score": score, "solvable": solvable(score, after),
-            "after": after, "own": own,
-            "top": [self.contribution(reached, *c) for c in contributors[:3]],
+            **easy, "own": own, "top": top,
         }
 
     @staticmethod
@@ -230,6 +248,7 @@ class CallGraph:
             chain.append(display_name(caller))
             caller = reached[caller].caller
         return {"cost": value, "after": cost.after(reached[key].nesting),
+                "solvability": cost.solvability or None,
                 "loops": nesting, "what": cost.label,
                 "path": cost.path, "line": cost.line, "chain": chain[::-1]}
 

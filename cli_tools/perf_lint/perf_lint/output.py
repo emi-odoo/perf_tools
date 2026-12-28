@@ -31,7 +31,9 @@ WHY = {
 SCORE_LEGEND = ("Score: 1 per query, x10 for each loop around it. It ranks "
                 "code, it does not count real queries.\n"
                 "Solvable: the share of it that the easy fixes (S4-5) would "
-                "remove, and what is left.")
+                "remove, and what is left.\n"
+                "Fix: the share that fixing this line alone would remove, and "
+                "how easy it is (S5: easiest).")
 PRIORITIES = ("fix now", "plan", "quick win", "low")
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 
@@ -85,9 +87,14 @@ def _rest(score: int, costs: list[dict[str, Any]], indent: str) -> None:
 
 
 def _solvable(result: dict[str, Any]) -> str:
-    if result["after"] == result["score"]:
+    if not result["easy_fixes"]:
         return "no easy fix found"
-    return f"{result['solvable'] or '<1'}% solvable (-> {result['after']})"
+    percent = _percent(result["solvable"], result["score"], result["after"])
+    return f"{percent} solvable (-> {result['after']})"
+
+
+def _percent(percent: int, before: int, after: int) -> str:
+    return "<1%" if not percent and after < before else f"{percent}%"
 
 
 def render_scores(scores: list[dict[str, Any]], total: int,
@@ -126,8 +133,10 @@ def _render_costs(costs: list[dict[str, Any]], root: str, indent: str,
                 t["loops"], f" in {t['loops']} nested loops")
             where = (f"  {_display(t['path'])}:{t['line']}" if t["path"]
                      else "  (the ORM itself)")
+            fix = (f"  fix: -{_percent(t['gain'], t['cost'], t['after'])}, "
+                   f"S{t['solvability']}" if t["solvability"] else "")
             print(f"{indent}{t['cost']:>6}  "
-                  f"{_c(BOLD, t['what'] + loops, color)}{where}")
+                  f"{_c(BOLD, t['what'] + loops, color)}{where}{fix}")
         steps = chain[1:] if chain[:1] == [root] else chain
         if steps:
             margin = f"{indent}{'':>8}"

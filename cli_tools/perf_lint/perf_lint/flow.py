@@ -12,7 +12,8 @@ from typing import Any, Iterable
 
 from .astutils import const_str
 from .model import FieldAccess, FieldDecl, Finding, Project
-from .score import CallGraph, Cost, Key, display_name, solvable
+from .score import (CallGraph, Cost, Key, add_gains, display_name,
+                    summary)
 
 #: (model name, field name)
 FieldKey = tuple[str, str]
@@ -454,18 +455,19 @@ class _Flow:
         for group, cost in self.extra:
             nesting, value = cost.at(0)
             groups[group].append({
-                "cost": value, "after": value, "loops": nesting,
-                "what": cost.label,
+                "cost": value, "after": value, "solvability": None,
+                "loops": nesting, "what": cost.label,
                 "path": "", "line": 0, "chain": []})
         unknown = sum(fields_ is None for key in reached
                       for _m, _n, fields_, _l in graph.writes.get(key, ()))
-        score, after = (sum(c[k] for costs in groups.values() for c in costs)
-                        for k in ("cost", "after"))
+        every = [c for costs in groups.values() for c in costs]
+        score = sum(c["cost"] for c in every)
+        add_gains(every, score)
         return {
             "method": display_name((self.model, method)),
             "fields": fields,
-            "score": score, "solvable": solvable(score, after),
-            "after": after,
+            **summary(score, [(c["cost"], c["after"], c["solvability"] or 0)
+                              for c in every]),
             "groups": sorted(({
                 "why": why, "note": self.notes.get(why, ""),
                 "score": sum(c["cost"] for c in costs),
