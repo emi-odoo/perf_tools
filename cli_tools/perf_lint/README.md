@@ -124,6 +124,8 @@ Everything needed to find a problem, fix it and check the fix. Pass
 | finding, cost | `solvability` | 1-5, 5 is the easiest to fix; `null` on a cost without a finding |
 | finding | `priority` | `fix now`, `plan`, `quick win` or `low` |
 | method | `score` | 1 per query, x10 for each loop around it |
+| method | `own` | the part of the score in the method itself |
+| method | `local` | the part of the score in the linted code, dependencies left out |
 | method | `solvable` | % of the score that the easy fixes (solvability 4-5) remove |
 | method | `after` | score left once the easy fixes are done |
 | method | `easy_fixes` | how many easy fixes there are |
@@ -177,6 +179,7 @@ Everything needed to find a problem, fix it and check the fix. Pass
 | `MODEL.METHOD[,...]` before the paths | explain these methods, ORM side effects included, instead of ranking all of them |
 | `--fields NAMES` | with `MODEL.METHOD`: comma-separated fields read or written |
 | `--top N` | methods (or fields) to show, 0 for all (default 20, or all with `--json`) |
+| `--local` | rank by the part of the score in the linted code and list only those costs; not with `MODEL.METHOD` |
 | `--costs N` | costs to list per method, or per group with `MODEL.METHOD`, 0 for all (default 3); no effect with `--json` |
 | `--json` | only `{"model.method": {"score": integer, "solvable": percent}}`; not the same as `--format json`, which has the details |
 
@@ -242,6 +245,7 @@ Sampled on Odoo Community 19.0; not every hit was read.
 perf-lint score my_addon/                       # the 20 most expensive methods
 perf-lint score my_addon/ --top 0 --format json # all of them, with the details
 perf-lint score my_addon/ --costs 10            # the 10 biggest costs of each, not 3
+perf-lint score my_addon/ --local               # rank by the costs in my_addon, not in core
 perf-lint score my_addon/ --json                # all of them, score and solvable %
 perf-lint score my_addon/ --addons-path ~/odoo/addons,~/enterprise
                                                 # follow calls into core too

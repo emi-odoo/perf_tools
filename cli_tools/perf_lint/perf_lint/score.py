@@ -38,6 +38,8 @@ class Cost:
     solvability: int = 0
     #: what a fix leaves of it, out of its loops
     left: int = 0
+    #: in the linted code, not in a dependency
+    local: bool = True
 
     def at(self, nesting: int) -> tuple[int, int]:
         """(loops, cost) once called from inside `nesting` loops."""
@@ -99,6 +101,8 @@ def _key(mod: ModuleCtx, klass: ModelClass | None,
 class CallGraph:
     #: listed per method or group, None for all (--costs)
     max_costs: int | None = 3
+    #: rank by the costs in the linted code, and list no other (--local)
+    local_only = False
 
     def __init__(self, project: Project, findings: list[Finding]) -> None:
         self.units: dict[Key, Unit] = defaultdict(Unit)
@@ -143,7 +147,7 @@ class CallGraph:
             self.units[_key(mod, ev.klass, ev.method)].costs.append(Cost(
                 1, mod.loop_depth[pos] if counts else 0, f"{ev.fname}()",
                 mod.path, ev.node.lineno,
-                solvability.get(pos, 0), left=1))
+                solvability.get(pos, 0), left=1, local=not mod.is_context))
         spans = [(m.node.lineno, m.node.end_lineno or 0, _key(mod, k, m))
                  for k in mod.models + mod.other_classes
                  for m in k.methods.values()]
@@ -240,6 +244,9 @@ class CallGraph:
             (value, cost.after(reached[key].nesting), cost.solvability)
             for value, _nesting, key, cost in contributors])
         contributors.sort(key=lambda c: (-c[0], c[3].path, c[3].line))
+        local = sum(c[0] for c in contributors if c[3].local)
+        if self.local_only:
+            contributors = [c for c in contributors if c[3].local]
         # several overrides: point at the first one in the linted code
         mod, method = next(s for s in self.units[root].sites
                            if not s[0].is_context)
@@ -249,7 +256,7 @@ class CallGraph:
         return {
             "method": display_name(root), "path": mod.path,
             "line": method.node.lineno,
-            **easy, "own": own, "top": top,
+            **easy, "own": own, "local": local, "top": top,
         }
 
     @staticmethod
@@ -277,6 +284,7 @@ def score_methods(graph: CallGraph) -> list[dict[str, Any]]:
     """Every linted method with a non-zero score, most expensive first."""
     scores = [graph.score(key) for key, unit in list(graph.units.items())
               if any(not mod.is_context for mod, _m in unit.sites)]
-    return sorted((s for s in scores if s["score"]),
-                  key=lambda s: (-s["score"], -s["own"], s["path"],
+    rank = "local" if graph.local_only else "score"
+    return sorted((s for s in scores if s[rank]),
+                  key=lambda s: (-s[rank], -s["own"], s["path"],
                                  s["line"]))

@@ -98,13 +98,14 @@ def _percent(percent: int, before: int, after: int) -> str:
 
 
 def render_scores(scores: list[dict[str, Any]], total: int,
-                  color: bool) -> None:
+                  color: bool, local: bool = False) -> None:
     for s in scores:
+        linted = f"linted code {s['local']}, " if local else ""
         print(f"{_c(BOLD, s['method'], color)}  score {s['score']}, "
-              f"own code {s['own']}, {_solvable(s)}  "
+              f"{linted}own code {s['own']}, {_solvable(s)}  "
               f"{_display(s['path'])}:{s['line']}")
         _render_costs(s["top"], s["method"], "", color)
-        _rest(s["score"], s["top"], "")
+        _rest(s["local" if local else "score"], s["top"], "")
         print()
     print(f"{len(scores)} of {total} method(s) with a cost")
     print(SCORE_LEGEND)

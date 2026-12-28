@@ -1392,6 +1392,53 @@ class ScoreTests(unittest.TestCase):
         """, select=["SD101"])
         self.assertEqual(codes(findings), ["SD101"])
 
+    def test_local_ranks_by_the_linted_code(self):
+        core = HEADER + textwrap.dedent("""
+            class Base(models.Model):
+                _name = "my.base"
+
+                def slow(self):
+                    for record in self:
+                        self.env["my.tag"].search([("a", "=", record.id)])
+        """)
+        app = HEADER + textwrap.dedent("""
+            class Base(models.Model):
+                _inherit = "my.base"
+
+                def core_only(self):
+                    self.slow()
+
+                def mixed(self):
+                    self.slow()
+                    self.env["my.tag"].search([("a", "=", 1)])
+
+                def ours(self):
+                    self.env["my.tag"].search([("a", "=", 1)])
+                    self.env["my.tag"].search([("b", "=", 1)])
+        """)
+        with tempfile.TemporaryDirectory() as tmp:
+            for addon, depends, source in (
+                    ("core", [], core), ("app", ["core"], app)):
+                os.mkdir(os.path.join(tmp, addon))
+                AddonsPathTests._write(tmp, f"{addon}/__manifest__.py",
+                                       repr({"name": addon,
+                                             "depends": depends}))
+                AddonsPathTests._write(tmp, f"{addon}/models.py", source)
+
+            def ranking(*args):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    main(["score", os.path.join(tmp, "app"), "--addons-path",
+                          tmp, "--format", "json", *args])
+                return [(s["method"].rpartition(".")[2], s["score"],
+                         s["local"], len(s["top"]))
+                        for s in json.loads(out.getvalue())]
+
+            self.assertEqual(ranking(), [
+                ("mixed", 11, 1, 2), ("core_only", 10, 0, 1),
+                ("ours", 2, 2, 2)])
+            self.assertEqual(ranking("--local"), [
+                ("ours", 2, 2, 2), ("mixed", 11, 1, 1)])
+
     def test_clean_helper_called_in_a_loop_is_multiplied(self):
         scores = self.score(self.HELPER + """
         def once(self):

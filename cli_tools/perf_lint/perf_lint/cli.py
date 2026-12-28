@@ -140,6 +140,9 @@ def score_main(argv: list[str]) -> int:
     parser.add_argument("--costs", type=int, default=3, metavar="N",
                         help="costs to list per method, or per group with a "
                              "model.method, 0 for all (default: 3)")
+    parser.add_argument("--local", action="store_true",
+                        help="rank by the costs in the linted code, and list "
+                             "only these: the dependencies are still followed")
     parser.add_argument("--json", dest="format", action="store_const",
                         const="scores", help="only the scores, as "
                         '{"model.method": {"score": integer, '
@@ -152,6 +155,8 @@ def score_main(argv: list[str]) -> int:
     args.paths = args.paths or ["."]
     if args.fields and not targets:
         parser.error("--fields needs a model.method")
+    if args.local and targets:
+        parser.error("--local ranks methods: it takes no model.method")
     context = _context(args) or declared_addons_paths([*args.paths, "."])
     if not context:
         print("perf_lint: no addons path found (--addons-path, or addons_path "
@@ -168,6 +173,7 @@ def score_main(argv: list[str]) -> int:
         if context else []
     graph = cache.graph(args.paths, excludes, cfg, context_dirs, args.plugin)
     graph.max_costs = args.costs or None
+    graph.local_only = args.local
     try:
         results = _score_targets(targets, fields, graph) \
             if targets else {"": score_methods(graph)}
@@ -199,7 +205,7 @@ def _print_scores(results: dict[str, Any], args: argparse.Namespace) -> None:
         print(json.dumps(shown if len(shown) > 1 else [*shown.values()][0],
                          indent=2))
     elif ranking is not None:
-        render_scores(ranking[:top], len(ranking), color)
+        render_scores(ranking[:top], len(ranking), color, args.local)
     else:
         render_targets(results, top, color)
 
