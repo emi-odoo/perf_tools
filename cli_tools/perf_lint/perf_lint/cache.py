@@ -24,9 +24,6 @@ from .flow import FlowGraph
 from .model import ModuleCtx, Project
 from .runner import Config, analyze, iter_files, iter_py_files
 
-#: about 1 MB each, for an addon like sale
-MAX_FILES = 400
-
 
 def graph(paths: list[str], excludes: list[str], cfg: Config,
           context_dirs: list[str], plugins: list[str]) -> FlowGraph:
@@ -149,9 +146,7 @@ def _path(key: str) -> str:
 def _load(key: str) -> Any:
     try:
         with open(_path(key), "rb") as fh:
-            result = pickle.loads(zlib.decompress(fh.read()))
-        os.utime(_path(key))  # the least recently used are deleted
-        return result
+            return pickle.loads(zlib.decompress(fh.read()))
     except Exception:  # missing or damaged, in many ways: compute it again
         return None
 
@@ -167,8 +162,5 @@ def _save(key: str, value: Any) -> None:
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as fh:
             fh.write(data)
         os.replace(fh.name, _path(key))
-        entries = sorted(os.scandir(folder), key=lambda e: -e.stat().st_mtime)
-        for entry in entries[MAX_FILES:]:
-            os.unlink(entry)
     except (OSError, RecursionError):
         pass  # read-only home, full disk, huge expression: only slower

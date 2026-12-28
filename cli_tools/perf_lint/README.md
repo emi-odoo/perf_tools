@@ -240,9 +240,11 @@ $ perf-lint score sale.order.write --fields state --json | jq '.["sale.order.wri
   So does going from `score model.method` to `score my_addon/` the first time.
 - In CI, keep the folder between runs. Only restore it from a source you trust:
   loading it can run code (it is a Python pickle).
-- The 400 most recently used files are kept. Each version of the code you score
-  adds one, about 1 MB for an addon like `sale`. Each version of a dependency
-  adds one too: about 2 MB for all those of `sale` together.
+- Nothing is ever deleted. Each version of the code you score adds a file, about
+  1 MB for an addon like `sale`. Each version of a dependency adds one too:
+  about 2 MB for all those of `sale` together. To free the space, delete the
+  folder, or only the old files:
+  `find ~/.cache/perf-lint -type f -mtime +90 -delete`.
 - When a file cannot be parsed its addon is not kept, so every run reports it.
 - Plain linting is not cached.
 
