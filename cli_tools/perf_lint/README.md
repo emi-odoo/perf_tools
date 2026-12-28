@@ -125,6 +125,7 @@ Everything needed to find a problem, fix it and check the fix. Pass
 | finding, cost | `solvability` | 1-5, 5 is the easiest to fix; `null` on a cost without a finding |
 | finding | `priority` | `fix now`, `plan`, `quick win` or `low` |
 | method | `score` | 1 per query, x10 for each loop around it |
+| method | `own` | the part of the score in the method itself |
 | method | `solvable` | % of the score that the easy fixes (solvability 4-5) remove |
 | method | `after` | score left once the easy fixes are done |
 | method | `easy_fixes` | how many easy fixes there are |
