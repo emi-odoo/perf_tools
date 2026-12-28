@@ -365,7 +365,12 @@ class FilteredInPythonTests(unittest.TestCase):
         for predicate, expected in (("t.name == 'a'", ["SD202"]),
                                     ("t.name.startswith('a')", ["SD202"]),
                                     ("clean(t.name) == 'a'", []),
-                                    ("t._is_late()", [])):
+                                    ("t._is_late()", []),
+                                    ("t.sudo()._is_late()", []),
+                                    ("t.sudo().name == 'a'", ["SD202"]),
+                                    ("t.name == 'a' and t._is_late()",
+                                     ["SD202"]),
+                                    ("clean(t.name) and t._is_late()", [])):
             with self.subTest(predicate=predicate):
                 findings, _n = lint_model(f"""
                     def load(self):

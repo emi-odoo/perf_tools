@@ -541,7 +541,7 @@ version of any of them.
 | SD109 | message-in-loop | info | `message_post`/`message_notify`/`send_mail` per iteration |
 | SD110 | report-in-loop | info | `_render_qweb_*` per iteration |
 | SD201 | unbounded-search-all | warning | `search([])` with no domain and no `limit=` |
-| SD202 | filtered-after-search | warning | `.filtered()` on a `search()` result — the predicate belongs in the domain; not when it needs Python (`clean(r.ref) == ref`, `r._is_late()`) |
+| SD202 | filtered-after-search | warning | `.filtered()` on a `search()` result — the predicate belongs in the domain; not when all of it needs Python (`clean(r.ref) == ref`, `r._is_late()`) |
 | SD203 | len-search | warning | `len(search(...))` — use `search_count()` / `_read_group` |
 | SD204 | sorted-after-search | info | `.sorted()` on a `search()` result — the sort belongs in `order=` |
 | SD205 | search-for-existence | warning | `search()` result used only as a truth test — add `limit=1` |

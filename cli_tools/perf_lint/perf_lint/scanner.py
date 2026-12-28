@@ -43,18 +43,29 @@ def _has_limit(call: ast.Call) -> bool:
 
 def _needs_python(call: ast.Call) -> bool:
     """filtered(lambda r: clean(r.ref) == ref) or filtered(lambda r: r._ok()):
-    no domain does that."""
+    no domain does that. With `and`, the other parts can still move to it."""
     fn = call.args[0] if call.args else None
     if not isinstance(fn, ast.Lambda) or not fn.args.args \
             or not isinstance(call.func, ast.Attribute) \
             or call.func.attr != "filtered":
         return False
     param = fn.args.args[0].arg
-    return any(isinstance(n, ast.Call) and (
+    tests = fn.body.values if isinstance(fn.body, ast.BoolOp) \
+        and isinstance(fn.body.op, ast.And) else [fn.body]
+    return all(any(isinstance(n, ast.Call) and (
         any(param in _names(arg) for arg in n.args)
         or isinstance(n.func, ast.Attribute)
-        and isinstance(n.func.value, ast.Name) and n.func.value.id == param)
-        for n in ast.walk(fn.body))
+        and n.func.attr not in SAME_RECORDS  # r.sudo().state
+        and _record_name(n.func.value) == param)
+        for n in ast.walk(test)) for test in tests)
+
+
+def _record_name(e: ast.AST) -> str | None:
+    """r for r, r.sudo(), r.sudo().with_company(c)..."""
+    while isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) \
+            and e.func.attr in SAME_RECORDS:
+        e = e.func.value
+    return e.id if isinstance(e, ast.Name) else None
 
 
 def _names(node: ast.AST) -> set[str]:
