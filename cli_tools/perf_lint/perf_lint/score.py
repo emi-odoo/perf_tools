@@ -12,6 +12,7 @@ from typing import Any, Callable, NamedTuple, Sequence
 
 from .constants import QUERY_METHODS
 from .model import EASY, Finding, MethodInfo, ModelClass, ModuleCtx, Project
+from .registry import has_noqa
 from .scanner import scan_module
 
 #: assumed iterations of a loop: its content costs this many times more
@@ -194,7 +195,12 @@ class CallGraph:
                 continue
             caller = self.units[_key(mod, call.klass, call.method)]
             pos = (call.node.lineno, call.node.col_offset)
-            nesting, self_nesting = (0, 0) if id(call.node) in batched \
+            # no finding on a clean helper: its noqa is only read here
+            accepted = id(call.node) in batched or (
+                not mod.is_context and has_noqa(
+                    "SD101", mod.lines, pos[0],
+                    call.node.end_lineno or pos[0], bare=False))
+            nesting, self_nesting = (0, 0) if accepted \
                 else (mod.loop_depth[pos], mod.self_depth[pos])
             if call.is_function:
                 targets = {(mod.path, call.name)} & self.units.keys()

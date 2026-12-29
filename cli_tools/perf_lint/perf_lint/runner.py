@@ -27,9 +27,12 @@ class Config:
     --ignore SD3 disables all SD3xx checks."""
 
     def __init__(self, select: list[str] | None = None,
-                 ignore: list[str] | None = None) -> None:
+                 ignore: list[str] | None = None,
+                 bare_noqa: bool = True) -> None:
         self.select = select or []
         self.ignore = ignore or []
+        #: a noqa without codes suppresses too: not for the score
+        self.bare_noqa = bare_noqa
 
     def enabled(self, code: str) -> bool:
         if self.select and not any(code.startswith(p) for p in self.select):
@@ -182,7 +185,7 @@ def analyze(
                 continue  # anchored in a context (registry-only) file
             if not cfg.enabled(f.code):
                 continue
-            if suppressed(f, lines_by_path[f.path]):
+            if suppressed(f, lines_by_path[f.path], cfg.bare_noqa):
                 n_suppressed += 1
                 continue
             if f.path in mod_by_path:

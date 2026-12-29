@@ -37,18 +37,26 @@ DEFAULT_SCORES = {"error": (4, 3), "warning": (3, 3), "info": (2, 3)}
 NOQA_RE = re.compile(r"#\s*noqa(?::\s*(?P<codes>[A-Z0-9, ]+))?", re.I)
 
 
-def suppressed(finding: Finding, lines: list[str]) -> bool:
-    """A noqa on ANY physical line of the flagged node suppresses it."""
-    last = max(finding.end_line, finding.line)
-    for lineno in range(finding.line, min(last, len(lines)) + 1):
+def suppressed(finding: Finding, lines: list[str], bare: bool) -> bool:
+    return has_noqa(finding.code, lines, finding.line, finding.end_line, bare)
+
+
+def has_noqa(code: str, lines: list[str], first: int, last: int,
+             bare: bool) -> bool:
+    """A noqa on ANY physical line of the flagged node suppresses it.
+
+    `bare`: also one without codes, which may be meant for another linter."""
+    for lineno in range(first, min(max(first, last), len(lines)) + 1):
         m = NOQA_RE.search(lines[lineno - 1])
         if not m:
             continue
         codes = m.group("codes")
         if not codes:
-            return True  # bare noqa
+            if bare:
+                return True
+            continue
         # the codes may be followed by an explanation
-        if finding.code in re.findall(r"[A-Z]+[0-9]+", codes.upper()):
+        if code in re.findall(r"[A-Z]+[0-9]+", codes.upper()):
             return True
     return False
 

@@ -310,8 +310,11 @@ How the score is counted:
 - What is inside a `raise` is not counted: it ends the loop, unless a `try` in
   the loop may catch it.
 - Each method counts once, by its shortest call chain, up to 5 calls away.
-- Loops accepted with `# noqa`, `--ignore` or a chunked `create([...])` do
+- Loops accepted with `# noqa: SD101`, `--ignore` or a chunked `create([...])` do
   not multiply, and `@ormcache` methods are not followed.
+- `# noqa: SD101` on a call to a helper in a loop accepts that loop too, though
+  linting reports nothing there. In dependencies it is ignored, and so is a
+  `# noqa` without codes everywhere.
 - A function given to `precommit.add()`, `postcommit.add()` or the rollback
   ones is not counted: it runs later, not where it is defined. It is still
   linted.
@@ -502,6 +505,9 @@ Flake8-style, inline:
 tags = self.env["my.tag"].search([])   # noqa: SD201  (known-small table)
 whatever = ...                         # noqa          (suppress everything)
 ```
+
+A `# noqa` without codes may be there for another linter: `perf-lint score`
+ignores it and counts the line in full. Only one with codes lowers a score.
 
 Text after the codes is ignored. SD302 is reported on the field, but a `noqa`
 on the line of a search accepts that search.

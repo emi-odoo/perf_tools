@@ -14,7 +14,7 @@ Usage (from the repo root):
 
 Inline suppression (flake8-style):
     tags = self.env["my.tag"].search([])  # noqa: SD201  (known-small table)
-    anything = ...                        # noqa          (suppress all)
+    anything = ...                        # noqa          (suppress all, not in `score`)
 A file whose first lines contain "# perf-lint: skip-file" is skipped.
 
 Checks (SD1xx loops/N+1 · SD2xx ORM misuse · SD3xx indexing · SD4xx storage ·

@@ -1490,8 +1490,26 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(self.score(body.format(""))[name]["score"], 10)
         self.assertEqual(
             self.score(body.format("  # noqa: SD101"))[name]["score"], 1)
+        self.assertEqual(
+            self.score(body.format("  # noqa"))[name]["score"], 10)
         self.assertEqual(self.score(
             body.format(""), args=["--ignore", "SD1"])[name]["score"], 1)
+
+    def test_accepted_loop_around_a_helper_is_not_multiplied(self):
+        body = """
+            def load(self):
+                for chunk in self:
+                    self._helper(
+                        chunk){}
+
+            def _helper(self, chunk):
+                return self.env["my.tag"].search([("a", "=", chunk.name)])
+        """
+        for noqa, expected in (("", 10), ("  # noqa: SD101", 1),
+                               ("  # noqa", 10), ("  # noqa: E501", 10)):
+            with self.subTest(noqa=noqa):
+                self.assertEqual(self.score(
+                    body.format(noqa))["my.order.load"]["score"], expected)
 
     #: calls of _each() from a loop, is it on one record each time?
     CALLS_IN_A_LOOP = [

@@ -30,8 +30,9 @@ from .runner import DATA_CODES, Config, analyze, iter_files, iter_py_files
 
 def graph(paths: list[str], excludes: list[str], cfg: Config,
           context_dirs: list[str], plugins: list[str]) -> FlowGraph:
-    if not plugins:  # their checks may use the XML and CSV files, no score does
-        cfg = Config(cfg.select, [*cfg.ignore, *DATA_CODES])
+    # plugin checks may use the XML and CSV files, no score does
+    cfg = Config(cfg.select, [*cfg.ignore, *(() if plugins else DATA_CODES)],
+                 bare_noqa=False)
     linted = list(iter_py_files(paths, excludes))
     seen = set(linted)
     addons: dict[str, list[str]] = {}

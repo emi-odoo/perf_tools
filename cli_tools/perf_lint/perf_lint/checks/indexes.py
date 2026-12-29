@@ -95,7 +95,7 @@ class IndexChecker(Checker):
                             f"directly or store an aggregate")
                         yield found
                         # a noqa here does not cover the next use
-                        if not suppressed(found, mod.lines):
+                        if not suppressed(found, mod.lines, cfg.bare_noqa):
                             seen_dotted.add((t.model, path))
                 # =like adds no wildcard: only a literal leading % defeats btree
                 if "like" in t.op and cfg.enabled("SD303") and (
@@ -133,7 +133,7 @@ class IndexChecker(Checker):
                 if project.has_index(owner, t.fname, t.searched):
                     continue  # models.Index, or a unique constraint
                 use = self.finding("SD302", mod, t.node)
-                if suppressed(use, mod.lines):
+                if suppressed(use, mod.lines, cfg.bare_noqa):
                     yield use  # accepts this search only, not the next ones
                     continue
                 seen.add((owner, t.fname))
